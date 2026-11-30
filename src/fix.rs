@@ -516,7 +516,8 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             let res = apply(&dir, file, g, old).await;
             let ok = !still_vulnerable(&dir, file, g, old);
             let changed = !sh(&dir, "git", &["status", "--porcelain"]).await?.trim().is_empty();
-            let action = outcome(res.is_ok(), ok, changed, existing.is_some());
+            // The branch is rebuilt from the default branch, so we never continue a PR's branch.
+            let action = outcome(res.is_ok(), ok, changed, false);
             if action == Outcome::Commit {
                 sh(&dir, "git", &["add", "-A"]).await?;
                 let msg =
