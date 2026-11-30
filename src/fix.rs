@@ -269,7 +269,8 @@ fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>,
     let mut fixable = Vec::new();
     let mut unfixable = Vec::new();
     for (key, v) in by {
-        let pending = v.iter().any(|t| t.status == Status::Open && t.fix_attempts < max_attempts);
+        // FixProposed groups are re-applied too: the fix branch is rebuilt from the default branch on every run.
+        let pending = v.iter().any(|t| (t.status == Status::Open && t.fix_attempts < max_attempts) || t.status == Status::FixProposed);
         if !pending {
             continue;
         }
@@ -375,11 +376,27 @@ fn note_group(state: &mut State, key: &str, note: String) {
     }
 }
 
+/// Trailer on every fix commit pushed by the App. Commits pushed with a personal
+/// token (older pipelines) lack it, so such a branch is always rebuilt and re-pushed.
+const APP_TRAILER: &str = "Vuln-Sentinel-Pushed-By: app";
+
+/// Whether the rebuilt branch has the same tree as the remote fix branch, and the
+/// remote head was pushed by the App (carries the trailer).
+async fn same_as_remote_app_push(dir: &Path, branch: &str) -> bool {
+    if sh(dir, "git", &["fetch", "--quiet", "--depth", "1", "origin", branch]).await.is_err() {
+        return false;
+    }
+    let tree = |r: &'static str| async move { sh(dir, "git", &["rev-parse", r]).await.map(|s| s.trim().to_string()) };
+    let (Ok(local), Ok(remote)) = (tree("HEAD^{tree}").await, tree("FETCH_HEAD^{tree}").await) else { return false };
+    let msg = sh(dir, "git", &["log", "-1", "--format=%B", "FETCH_HEAD"]).await.unwrap_or_default();
+    local == remote && msg.contains(APP_TRAILER)
+}
+
 /// Repositories with open findings, least-attempted first (then by name), so every
 /// repository gets a turn instead of always the alphabetically first ones.
 fn repo_order(items: &[&Tracked]) -> Vec<String> {
     let mut tries: BTreeMap<&str, u32> = BTreeMap::new();
-    for t in items.iter().filter(|t| t.status == Status::Open) {
+    for t in items.iter().filter(|t| matches!(t.status, Status::Open | Status::FixProposed)) {
         let e = tries.entry(t.finding.repo.as_str()).or_insert(u32::MAX);
         *e = (*e).min(t.fix_attempts);
     }
@@ -475,8 +492,10 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             disable_auto_merge(gh, pr).await?;
         }
     }
-    // Continue an open fix PR's branch; otherwise start fresh from the default branch.
-    let base = if existing.is_some() { cfg.branch.as_str() } else { repo.default_branch.as_str() };
+    // Always rebuild the fix branch from the default branch and re-apply every fix, so
+    // the App is the branch's only pusher: an approval from the owner counts only when
+    // someone else pushed last, and old branches carry commits pushed with a personal token.
+    let base = repo.default_branch.as_str();
     let url = format!("https://x-access-token:{}@github.com/{name}.git", gh.token());
     sh(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()]).await?;
     sh(&dir, "git", &["config", "user.name", "vuln-sentinel[bot]"]).await?;
@@ -491,9 +510,6 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             if !below_target(&dir, file, g) {
                 // Already at or above the target on this branch: bumping would downgrade.
                 tracing::info!("{name}: {} already >= {} in {file}; skipping", g.package, g.target);
-                if existing.is_some() {
-                    fixed.push((g.key.clone(), file.clone()));
-                }
                 continue;
             }
             tried = true;
@@ -503,11 +519,9 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             let action = outcome(res.is_ok(), ok, changed, existing.is_some());
             if action == Outcome::Commit {
                 sh(&dir, "git", &["add", "-A"]).await?;
-                let msg = format!("fix(deps): bump {} to {} in {file} ({} {})", g.package, g.target, g.ecosystem, g.severity);
+                let msg =
+                    format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity);
                 sh(&dir, "git", &["commit", "-q", "-m", &msg]).await?;
-                fixed.push((g.key.clone(), file.clone()));
-            } else if action == Outcome::AlreadyFixed {
-                // Already fixed by an earlier commit on the open fix PR's branch: link it, don't report failure.
                 fixed.push((g.key.clone(), file.clone()));
             } else {
                 sh(&dir, "git", &["reset", "-q", "--hard"]).await?;
@@ -550,9 +564,30 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     });
     if fixed.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
+        if let Some(pr) = &existing {
+            // Nothing left to put on a rebuilt branch: the old PR is stale (and may have been
+            // pushed with a personal token), so close it instead of leaving it unmergeable.
+            let n = pr["number"].as_u64().context("fix PR has no number")?;
+            tracing::info!("{name}: rebuilt fix branch is empty; closing #{n}");
+            let note = "Closing: rebuilt from the default branch, none of these upgrades are still needed or could be re-applied. \
+                        vuln-sentinel's verify scan closes the issues that are resolved; a new Bot PR opens for anything still vulnerable.";
+            gh.post(&format!("/repos/{name}/issues/{n}/comments"), &json!({"body": note})).await?;
+            gh.patch(&format!("/repos/{name}/pulls/{n}"), &json!({"state": "closed"})).await?;
+            for t in state.findings.values_mut() {
+                if &t.finding.repo == name && t.status == Status::FixProposed {
+                    t.status = Status::Open;
+                    t.pr = None;
+                }
+            }
+        }
         return Ok(());
     }
-    sh(&dir, "git", &["push", "--quiet", "--force", "origin", &cfg.branch]).await?;
+    if existing.is_some() && same_as_remote_app_push(&dir, &cfg.branch).await {
+        // Unchanged and last pushed by the App: pushing again would only dismiss approvals.
+        tracing::info!("{name}: fix branch unchanged; not pushing");
+    } else {
+        sh(&dir, "git", &["push", "--quiet", "--force", "origin", &cfg.branch]).await?;
+    }
     let _ = std::fs::remove_dir_all(&dir);
 
     let pr: Value = match existing {
@@ -583,9 +618,16 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         }
     }
     let pr_ref = PrRef { number, url: pr["html_url"].as_str().unwrap_or_default().to_string(), auto_merge: auto };
+    for t in state.findings.values_mut() {
+        if &t.finding.repo == name && t.status == Status::FixProposed && !fixed.iter().any(|(k, f)| *k == t.group() && *f == t.finding.file)
+        {
+            t.status = Status::Open;
+            t.pr = None;
+        }
+    }
     for (key, file) in &fixed {
         for t in state.group_mut(key) {
-            if t.status == Status::Open && &t.finding.file == file {
+            if matches!(t.status, Status::Open | Status::FixProposed) && &t.finding.file == file {
                 t.status = Status::FixProposed;
                 t.pr = Some(pr_ref.clone());
                 t.note = None;
@@ -756,7 +798,37 @@ mod tests {
             tracked("zeta/z", Status::FixProposed, 0),
         ];
         let refs: Vec<&Tracked> = items.iter().collect();
-        assert_eq!(repo_order(&refs), vec!["dennis/aiot", "Beta/b", "Alpha/a"]);
+        // Repos with an open fix PR are visited too: their branch is rebuilt by the App.
+        assert_eq!(repo_order(&refs), vec!["dennis/aiot", "zeta/z", "Beta/b", "Alpha/a"]);
+    }
+
+    #[tokio::test]
+    async fn pushes_unless_unchanged_and_app_pushed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (remote, work) = (tmp.path().join("remote.git"), tmp.path().join("work"));
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap().success();
+            assert!(ok, "git {args:?}");
+        };
+        git(tmp.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(tmp.path(), &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+        git(&work, &["config", "user.email", "t@t"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        std::fs::write(work.join("go.mod"), "module m\n").unwrap();
+        git(&work, &["add", "-A"]);
+        // Pushed with a personal token: same tree, but no trailer -> must re-push.
+        git(&work, &["commit", "-q", "-m", "fix(deps): bump x"]);
+        git(&work, &["push", "-q", "origin", "HEAD:refs/heads/fix"]);
+        assert!(!same_as_remote_app_push(&work, "fix").await);
+        // Pushed by the App with the same tree -> skip, so approvals are not dismissed.
+        git(&work, &["commit", "-q", "--amend", "-m", &format!("fix(deps): bump x\n\n{APP_TRAILER}")]);
+        git(&work, &["push", "-q", "-f", "origin", "HEAD:refs/heads/fix"]);
+        assert!(same_as_remote_app_push(&work, "fix").await);
+        // Tree changed -> push.
+        std::fs::write(work.join("go.mod"), "module m\n\ngo 1.25\n").unwrap();
+        git(&work, &["commit", "-qam", &format!("fix(deps): bump y\n\n{APP_TRAILER}")]);
+        assert!(!same_as_remote_app_push(&work, "fix").await);
     }
 
     #[test]
