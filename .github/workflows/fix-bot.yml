@@ -1,7 +1,8 @@
 name: Vuln Sentinel Fix Bot
 
-# Daily gated remediation of ONE allowlisted repository, as vuln-sentinel-fix-bot[bot].
-# Every write uses an App installation token scoped to that repository; no PAT is used.
+# Daily gated remediation of EVERY fixable repository in rollout/stage*.txt (or one
+# repository on manual dispatch), as vuln-sentinel-fix-bot[bot].
+# Every write uses an App installation token scoped to one repository; no PAT is used.
 # Fix PRs never auto-merge: the target's ruleset requires a human approval and green CI,
 # and the run refuses to open PRs if that ruleset is missing or weak.
 
@@ -11,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       repo:
-        description: owner/name; must be listed (not scan-only) in rollout/stage*.txt
+        description: owner/name (listed, not scan-only, in rollout/stage*.txt); empty = every fixable target
         type: string
-        default: dennislee928/QASM
+        default: ''
       dry-run:
         description: Scan and plan fixes without writing to GitHub
         type: boolean
@@ -28,12 +29,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        env:
+          ONE: ${{ inputs.repo }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ONE" ]]; then
+            list=$(jq -cn --arg r "$ONE" '[$r]')
+          else
+            list=$(grep -hvE '^\s*(#|$)' rollout/stage*.txt | awk '$2 != "scan-only" {print $1}' | sort -u | jq -R . | jq -cs .)
+          fi
+          echo "targets: $list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
   remediation:
+    needs: targets
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # One target at a time: each job mints its own single-repo App token.
+      max-parallel: 1
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
     env:
       VS_AUTH_MODE: app
-      TARGET: ${{ inputs.repo || 'dennislee928/QASM' }}
+      TARGET: ${{ matrix.target }}
       DRY_RUN: ${{ inputs.dry-run && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w fix-bot.yml -s success -L 20 --json databaseId -q '.[].databaseId'); do
+          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w fix-bot.yml -s completed -L 30 --json databaseId -q '.[].databaseId'); do
             if gh run download "$id" -R "$GITHUB_REPOSITORY" -n "fix-bot-state-${{ steps.target.outputs.owner }}-${{ steps.target.outputs.name }}" -D state 2>/dev/null; then
               echo "restored state from run $id"; exit 0
             fi
@@ -126,6 +153,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fix-bot-reports
+          name: fix-bot-reports-${{ steps.target.outputs.owner }}-${{ steps.target.outputs.name }}
           path: reports/
           if-no-files-found: ignore

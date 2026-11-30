@@ -357,15 +357,39 @@ fn note_group(state: &mut State, key: &str, note: String) {
     }
 }
 
+/// Repositories with open findings, least-attempted first (then by name), so every
+/// repository gets a turn instead of always the alphabetically first ones.
+fn repo_order(items: &[&Tracked]) -> Vec<String> {
+    let mut tries: BTreeMap<&str, u32> = BTreeMap::new();
+    for t in items.iter().filter(|t| t.status == Status::Open) {
+        let e = tries.entry(t.finding.repo.as_str()).or_insert(u32::MAX);
+        *e = (*e).min(t.fix_attempts);
+    }
+    let mut v: Vec<(u32, &str)> = tries.into_iter().map(|(r, n)| (n, r)).collect();
+    v.sort();
+    v.into_iter().map(|(_, r)| r.to_string()).collect()
+}
+
+/// True if the lockfile still holds the package at any version below the target.
+/// `go get pkg@v` and npm/yarn/pnpm overrides pin exactly: bumping a package the
+/// branch already has newer would downgrade it, and its dependents with it.
+fn below_target(root: &Path, file: &str, g: &Group) -> bool {
+    let Ok(c) = std::fs::read_to_string(root.join(file)) else { return true };
+    lockfiles::parse(file, &c)
+        .iter()
+        .any(|d| d.name.eq_ignore_ascii_case(&g.package) && cmp_versions(&d.version, &g.target) == Ordering::Less)
+}
+
 pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, cfg: &FixCfg) -> Result<FixStats> {
     let mut stats = FixStats::default();
     let items: Vec<Tracked> = state.unresolved().cloned().collect();
     let refs: Vec<&Tracked> = items.iter().filter(|t| cfg.packages.is_empty() || cfg.packages.contains(&t.finding.package)).collect();
-    let mut repo_names: Vec<&String> = refs.iter().filter(|t| t.status == Status::Open).map(|t| &t.finding.repo).collect();
-    repo_names.sort();
-    repo_names.dedup();
-
-    for name in repo_names.into_iter().take(cfg.max_repos) {
+    for name in &repo_order(&refs) {
+        // Only repositories we actually try to fix count against the budget, so repos
+        // whose findings are all unfixable or exhausted cannot starve the others.
+        if stats.repos_attempted >= cfg.max_repos {
+            break;
+        }
         let Some(repo) = repos.get(name) else {
             tracing::warn!("fix {name}: repository not in the accessible repository list; skipped");
             continue;
@@ -444,7 +468,17 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     // (group key, lockfile) pairs that were fixed and committed.
     let mut fixed: Vec<(String, String)> = Vec::new();
     for g in &groups {
+        let mut tried = false;
         for (file, old) in &g.files {
+            if !below_target(&dir, file, g) {
+                // Already at or above the target on this branch: bumping would downgrade.
+                tracing::info!("{name}: {} already >= {} in {file}; skipping", g.package, g.target);
+                if existing.is_some() {
+                    fixed.push((g.key.clone(), file.clone()));
+                }
+                continue;
+            }
+            tried = true;
             let res = apply(&dir, file, g, old).await;
             let ok = !still_vulnerable(&dir, file, g, old);
             let changed = !sh(&dir, "git", &["status", "--porcelain"]).await?.trim().is_empty();
@@ -471,6 +505,9 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
                 }
             }
         }
+        if !tried {
+            continue;
+        }
         for t in state.group_mut(&g.key) {
             if t.status == Status::Open {
                 t.fix_attempts += 1;
@@ -482,6 +519,16 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             stats.groups_failed += 1;
         }
     }
+    // A later bump (e.g. `go get` resolving shared golang.org/x modules) must not
+    // have undone an earlier one: never claim a package fixed that fell back below target.
+    fixed.retain(|(key, file)| {
+        let g = groups.iter().find(|g| &g.key == key).expect("group of a fixed key");
+        let ok = !below_target(&dir, file, g);
+        if !ok {
+            tracing::warn!("{name}: {} fell below {} in {file} after later bumps; not claiming it fixed", g.package, g.target);
+        }
+        ok
+    });
     if fixed.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(());
@@ -665,6 +712,57 @@ pub fn ci_verdict(check_runs: &[Value], statuses: &[Value], merge_without_checks
 mod tests {
     use super::*;
     use crate::github::tests::{json_response, mock};
+
+    fn tracked(repo: &str, status: Status, fix_attempts: u32) -> Tracked {
+        let v: Value = json!({
+            "finding": {"repo": repo, "file": "go.mod", "ecosystem": "Go", "package": "p", "version": "1.0.0",
+                "vuln_id": "X", "aliases": [], "summary": "", "severity": null, "fixed": "1.0.1", "new_today": false},
+            "day": "2026-11-02", "status": "open", "first_seen": "2026-11-02T00:00:00Z", "last_seen": "2026-11-02T00:00:00Z",
+            "resolved_at": null, "issue": null, "pr": null, "fix_attempts": 0, "note": null
+        });
+        let mut t: Tracked = serde_json::from_value(v).unwrap();
+        t.status = status;
+        t.fix_attempts = fix_attempts;
+        t
+    }
+
+    #[test]
+    fn repo_order_gives_untried_repos_a_turn() {
+        // Uppercase owners sort first; exhausted repos must not hide the rest.
+        let items = [
+            tracked("Alpha/a", Status::Open, 3),
+            tracked("Beta/b", Status::Open, 1),
+            tracked("dennis/aiot", Status::Open, 0),
+            tracked("dennis/aiot", Status::Open, 3),
+            tracked("zeta/z", Status::FixProposed, 0),
+        ];
+        let refs: Vec<&Tracked> = items.iter().collect();
+        assert_eq!(repo_order(&refs), vec!["dennis/aiot", "Beta/b", "Alpha/a"]);
+    }
+
+    #[test]
+    fn below_target_catches_skips_and_downgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = |pkg: &str, target: &str| Group {
+            key: pkg.into(),
+            ecosystem: "Go".into(),
+            package: pkg.into(),
+            target: target.into(),
+            files: BTreeMap::new(),
+            vulns: 1,
+            severity: "HIGH",
+        };
+        let gomod = |crypto: &str| {
+            format!("module m\n\ngo 1.25.0\n\nrequire (\n\tgithub.com/jackc/pgx/v5 v5.10.0 // indirect\n\tgolang.org/x/crypto {crypto} // indirect\n)\n")
+        };
+        // AIoT#168: pgx already newer than the stale target -> must be skipped, not pinned down.
+        std::fs::write(dir.path().join("go.mod"), gomod("v0.58.1-0.20261009181718-2f1f834330b2")).unwrap();
+        assert!(!below_target(dir.path(), "go.mod", &g("github.com/jackc/pgx/v5", "v5.9.2")));
+        assert!(!below_target(dir.path(), "go.mod", &g("golang.org/x/crypto", "v0.58.1-0.20261009181718-2f1f834330b2")));
+        // A later sibling `go get` dropped x/crypto back to v0.51.0 -> no longer fixed.
+        std::fs::write(dir.path().join("go.mod"), gomod("v0.51.0")).unwrap();
+        assert!(below_target(dir.path(), "go.mod", &g("golang.org/x/crypto", "v0.58.1-0.20261009181718-2f1f834330b2")));
+    }
 
     #[tokio::test]
     async fn merging_disabled_cancels_queued_merge_and_never_calls_merge_api() {
