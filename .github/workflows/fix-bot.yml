@@ -38,6 +38,7 @@ jobs:
       - id: list
         env:
           ONE: ${{ inputs.repo }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ -n "$ONE" ]]; then
@@ -45,6 +46,19 @@ jobs:
           else
             list=$(grep -hvE '^\s*(#|$)' rollout/stage*.txt | awk '$2 != "scan-only" {print $1}' | sort -u | jq -R . | jq -cs .)
           fi
+          # Private repositories are out of scope: their CI cannot run on this account's
+          # Actions plan, so a fix PR could never pass the approval+CI gate.
+          # GITHUB_TOKEN sees only public repos of other accounts, so anything else is skipped.
+          public='[]'
+          for r in $(jq -r '.[]' <<<"$list"); do
+            if [[ "$(gh api "repos/$r" --jq .visibility 2>/dev/null)" == "public" ]]; then
+              public=$(jq -c --arg r "$r" '. + [$r]' <<<"$public")
+            else
+              echo "::notice::skipping $r: not a public repository"
+            fi
+          done
+          list=$public
+          [[ "$list" != "[]" ]] || { echo "::error::no public targets"; exit 1; }
           echo "targets: $list"
           echo "list=$list" >> "$GITHUB_OUTPUT"
 
