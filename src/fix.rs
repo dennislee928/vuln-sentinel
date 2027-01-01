@@ -163,6 +163,12 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
         .env("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS)
         // A repository's .npmrc must not choose the program npm runs as git.
         .env("npm_config_git", "git")
+        // Poetry's own git library starts ssh itself and asks the keyring for
+        // https logins; a repository's poetry.toml cannot override these.
+        .env("POETRY_SYSTEM_GIT_CLIENT", "true")
+        .env("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+        // Go fetches with git only: Mercurial over ssh is not limited by git's settings.
+        .env("GOVCS", "*:git")
         .env("CI", "true")
         .env("npm_config_ignore_scripts", "true")
         .env("COMPOSER_NO_INTERACTION", "1")
@@ -1202,6 +1208,15 @@ mod tests {
         let dial = "GIT_SSH_COMMAND='touch dialled; false' git ls-remote git@example.invalid:o/r.git";
         let e = sh(dir.path(), "sh", &["-c", dial]).await.unwrap_err().to_string();
         assert!(!dir.path().join("dialled").exists(), "ssh was started: {e}");
+    }
+
+    #[tokio::test]
+    async fn poetry_and_go_are_kept_away_from_the_users_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = sh(dir.path(), "env", &[]).await.unwrap();
+        for setting in ["POETRY_SYSTEM_GIT_CLIENT=true", "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring", "GOVCS=*:git"] {
+            assert!(env.lines().any(|l| l == setting), "{setting} is not set");
+        }
     }
 
     #[tokio::test]
