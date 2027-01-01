@@ -33,7 +33,8 @@ pub struct RepoDeps {
 
 /// List dependency files on the default branch and parse them.
 pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
-    let tree: Option<Value> = gh.get_opt(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, repo.default_branch)).await?;
+    let tree: Option<Value> =
+        gh.get_opt(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, crate::github::encode_ref(&repo.default_branch))).await?;
     let mut out = RepoDeps::default();
     let Some(tree) = tree else { return Ok(out) }; // empty repository
     if tree["truncated"] == true {
@@ -87,7 +88,7 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
         }
     }
     res.dependencies = all.len();
-    match osv_match::match_deps(http, &all, today_ids).await {
+    match osv_match::match_deps(http, gh.osv_api(), &all, today_ids).await {
         Ok(f) => res.findings = f,
         Err(e) => res.errors.push(format!("osv match: {e:#}")),
     }

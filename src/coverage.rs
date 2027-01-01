@@ -121,12 +121,8 @@ pub fn classify(targets: &[Repo], installs: &[InstallationView], has_ci: &HashMa
 /// Whether `repo` has at least one active, non-dynamic Actions workflow.
 /// Dynamic workflows (Dependabot, dependency graph) are not CI.
 async fn has_ci(gh: &GitHub, repo: &str) -> Result<bool> {
-    let v: serde_json::Value = gh.get(&format!("/repos/{repo}/actions/workflows?per_page=100")).await?;
-    Ok(v["workflows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|w| w["state"].as_str() == Some("active") && !w["path"].as_str().unwrap_or_default().starts_with("dynamic/")))
+    let workflows = gh.paginate_all(&format!("/repos/{repo}/actions/workflows?per_page=100"), Some("workflows"), 20).await?;
+    Ok(workflows.iter().any(|w| w["state"].as_str() == Some("active") && !w["path"].as_str().unwrap_or_default().starts_with("dynamic/")))
 }
 
 /// Gather everything: targets via the PAT, installations via the App JWT.
@@ -201,6 +197,17 @@ pub fn render(date: &str, c: &Coverage) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ci_is_found_beyond_the_first_page_of_workflows() {
+        use crate::github::tests::{json_response, mock};
+        let (gh, finish) = mock(vec![
+            json_response(r#"{"workflows":[]}"#, "Link: <{base}/p2>; rel=\"next\"\r\n"),
+            json_response(r#"{"workflows":[{"state":"active","path":".github/workflows/ci.yml"}]}"#, ""),
+        ]);
+        assert!(super::has_ci(&gh, "o/r").await.unwrap());
+        finish();
+    }
+
     use super::*;
 
     fn target(name: &str) -> Repo {

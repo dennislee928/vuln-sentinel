@@ -658,7 +658,7 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         }
     }
     // Fetch and push name the URL: a fixer could repoint `origin`.
-    let url = format!("https://github.com/{name}.git");
+    let url = gh.git_url(name);
     let auth = git_auth(gh.token());
     sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()], &auth).await?;
     let (author, email) = commit_identity(cfg.bot_authored_only);

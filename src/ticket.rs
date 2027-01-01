@@ -1,16 +1,18 @@
 //! Issue management: one issue per (repo, ecosystem, package) in the affected
-//! repository, plus one tracker issue per report day in the ops repository.
+//! repository, plus one rolling tracker issue in the ops repository.
 use crate::github::GitHub;
 use crate::model::cmp_versions;
 use crate::state::{IssueRef, State, Status, Tracked};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 
 pub const LABEL: &str = "vuln-sentinel";
+/// Marker of the rolling tracker issue.
+const TRACKER: &str = "tracker";
 
 pub struct TicketCfg {
     pub dry_run: bool,
@@ -121,7 +123,7 @@ fn issue_body(group: &str, items: &[&Tracked], cfg: &TicketCfg) -> String {
         let _ = writeln!(b, "\n> {n}");
     }
     if let Some(r) = &cfg.tracker_repo {
-        let days: HashSet<&str> = items.iter().map(|t| t.day.as_str()).collect();
+        let days: BTreeSet<&str> = items.iter().map(|t| t.day.as_str()).collect();
         for d in days {
             let _ = writeln!(b, "\nDaily report: https://github.com/{r}/blob/{}/{}/{d}.md", cfg.tracker_branch, cfg.report_dir);
         }
@@ -277,72 +279,62 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
     Ok(stats)
 }
 
-/// Create or refresh the tracker issue for `day` in the ops repository.
-pub async fn sync_tracker(gh: &GitHub, state: &mut State, day: &str, cfg: &TicketCfg, close: bool) -> Result<()> {
+/// Create or refresh the one tracker issue in the ops repository. It lists what
+/// is unresolved, changes only when that does, and is never closed here.
+pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Result<()> {
     let Some(repo) = &cfg.tracker_repo else { return Ok(()) };
     let mut groups: Vec<(String, Vec<&Tracked>)> = state
         .groups()
         .into_iter()
-        .map(|(g, v)| (g, v.into_iter().filter(|t| t.day == day).collect::<Vec<_>>()))
+        .map(|(g, v)| (g, v.into_iter().filter(|t| t.status != Status::Resolved).collect::<Vec<_>>()))
         .filter(|(_, v)| !v.is_empty())
         .collect();
-    groups.sort_by_key(|(g, v)| {
-        (v.iter().all(|t| t.status == Status::Resolved), std::cmp::Reverse(severity_rank(Some(top_severity(v)))), g.clone())
-    });
-    let total: usize = groups.iter().map(|(_, v)| v.len()).sum();
-    let open: usize = groups.iter().map(|(_, v)| v.iter().filter(|t| t.status != Status::Resolved).count()).sum();
+    groups.sort_by_key(|(g, v)| (std::cmp::Reverse(severity_rank(Some(top_severity(v)))), g.clone()));
+    let open: usize = groups.iter().map(|(_, v)| v.len()).sum();
     let mut body = format!(
-        "Daily report: https://github.com/{repo}/blob/{}/{}/{day}.md\n\n**{open} of {total}** findings discovered on {day} remain unresolved across **{}** package groups.\n\n",
+        "{}\n\nDaily reports: https://github.com/{repo}/tree/{}/{}\n\n**{open}** unresolved findings across **{}** package groups.\n\n",
+        marker(TRACKER),
         cfg.tracker_branch,
         cfg.report_dir,
         groups.len()
     );
     for (_, v) in &groups {
         let f = &v[0].finding;
-        let done = v.iter().all(|t| t.status == Status::Resolved);
-        let link = v[0].issue.as_ref().map(|i| format!(" — {}", i.url)).unwrap_or_default();
+        let link = v.iter().find_map(|t| t.issue.as_ref()).map(|i| format!(" — {}", i.url)).unwrap_or_default();
         let pr = v.iter().find_map(|t| t.pr.as_ref()).map(|p| format!(" · PR {}", p.url)).unwrap_or_default();
-        let line = format!(
-            "- [{}] `{}` {} `{}` ({} vulns, {}){link}{pr}\n",
-            if done { "x" } else { " " },
-            f.repo,
-            f.ecosystem,
-            f.package,
-            v.len(),
-            top_severity(v)
-        );
+        let line = format!("- `{}` {} `{}` ({} vulns, {}){link}{pr}\n", f.repo, f.ecosystem, f.package, v.len(), top_severity(v));
         if body.len() + line.len() > 60_000 {
             body.push_str("- … (truncated; see the daily report)\n");
             break;
         }
         body.push_str(&line);
     }
-    let title = format!("🛡️ vuln-sentinel {day}: {open}/{total} unresolved");
+    let title = "🛡️ vuln-sentinel tracker";
     if cfg.dry_run {
-        tracing::info!("[dry-run] tracker {repo}: {title}");
+        tracing::info!("[dry-run] tracker {repo}: {open} unresolved");
         return Ok(());
     }
-    let d = state.days.entry(day.to_string()).or_default();
-    match d.tracker_issue {
+    let h = hash(&body);
+    let mut number = state.tracker_issue;
+    if number.is_none() {
+        // A failed lookup is an error, not "no tracker yet".
+        number = existing_issues(gh, repo).await?.get(TRACKER).and_then(|i| i["number"].as_u64());
+    } else if state.tracker_hash == h {
+        return Ok(());
+    }
+    match number {
         Some(n) => {
-            let mut patch = json!({"title": title, "body": body});
-            if close {
-                patch["state"] = json!("closed");
-                patch["state_reason"] = json!("completed");
-            }
-            gh.patch(&format!("/repos/{repo}/issues/{n}"), &patch).await?;
+            gh.patch(&format!("/repos/{repo}/issues/{n}"), &json!({"title": title, "body": body})).await?;
         }
+        None if open == 0 => return Ok(()),
         None => {
             let _ = gh.post_idempotent(&format!("/repos/{repo}/labels"), &json!({"name": LABEL, "color": "b60205"})).await;
             let v = gh.post(&format!("/repos/{repo}/issues"), &json!({"title": title, "body": body, "labels": [LABEL]})).await?;
-            d.tracker_issue = v["number"].as_u64();
-            if close {
-                if let Some(n) = d.tracker_issue {
-                    gh.patch(&format!("/repos/{repo}/issues/{n}"), &json!({"state": "closed", "state_reason": "completed"})).await?;
-                }
-            }
+            number = v["number"].as_u64();
         }
     }
+    state.tracker_issue = number;
+    state.tracker_hash = h;
     Ok(())
 }
 
@@ -390,6 +382,33 @@ mod tests {
         let stats = sync(&gh, &mut state, &["me/a".to_string()].into(), &cfg).await.unwrap();
         assert_eq!((stats.created, stats.deferred), (0, 1));
         assert_eq!(finish().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_tracker_issue_and_only_on_change() {
+        use crate::github::tests::{json_response, mock};
+        let mut state = State::default();
+        state.findings.insert("k".into(), t("GHSA-1", "HIGH", Some("2.0.0"), Status::Open));
+        let mut other = t("GHSA-2", "LOW", None, Status::Open);
+        other.day = "2026-10-29".into();
+        state.findings.insert("l".into(), other);
+        let cfg = TicketCfg {
+            dry_run: false,
+            max_new: 1,
+            tracker_repo: Some("me/ops".into()),
+            tracker_branch: "main".into(),
+            report_dir: "reports".into(),
+        };
+        let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response(r#"{"number":7}"#, "")]);
+        sync_tracker(&gh, &mut state, &cfg).await.unwrap();
+        sync_tracker(&gh, &mut state, &cfg).await.unwrap();
+        assert_eq!(state.tracker_issue, Some(7));
+        assert_eq!(finish().len(), 3);
+
+        // Day order in an issue body is fixed, so an unchanged issue is not rewritten.
+        let items: Vec<&Tracked> = state.findings.values().collect();
+        let body = issue_body("g", &items, &cfg);
+        assert!(body.find("2026-10-28.md").unwrap() < body.find("2026-10-29.md").unwrap());
     }
 
     #[test]

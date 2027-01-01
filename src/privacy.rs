@@ -142,7 +142,7 @@ pub fn scrub_files(dirs: &[&Path], hidden: &BTreeSet<String>) -> Result<()> {
 
 /// Remove hidden repositories from the tracker issues this state knows about.
 pub async fn scrub_trackers(gh: &GitHub, state: &State, tracker_repo: &str, hidden: &BTreeSet<String>) -> Result<()> {
-    for number in state.days.values().filter_map(|d| d.tracker_issue) {
+    for number in state.days.values().filter_map(|d| d.tracker_issue).chain(state.tracker_issue) {
         let path = format!("/repos/{tracker_repo}/issues/{number}");
         let Some(issue) = gh.get_opt::<Value>(&path).await? else { continue };
         let old = issue["body"].as_str().unwrap_or_default();

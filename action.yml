@@ -82,7 +82,7 @@ inputs:
     description: Findings state file
     default: state/findings.json
   tracker-repo:
-    description: Repository for daily tracker issues (default - the calling repository)
+    description: Repository for the rolling tracker issue (default - the calling repository)
     default: ""
   commit-results:
     description: Commit reports, state and archive back to the calling repository
@@ -140,7 +140,12 @@ runs:
           tag=$(gh api "repos/${ACTION_REPO}/releases?per_page=50" \
             --jq "[.[] | select(.draft|not) | select(.tag_name == \"${ACTION_REF}\" or (.tag_name|startswith(\"${ACTION_REF}.\")))][0].tag_name // empty" 2>/dev/null || true)
         fi
-        if [ -n "$tag" ] && gh release download "$tag" -R "$ACTION_REPO" -p "vuln-sentinel-${target}.tar.gz" -D "$bin" --clobber 2>/dev/null; then
+        archive="vuln-sentinel-${target}.tar.gz"
+        if [ -n "$tag" ] && gh release download "$tag" -R "$ACTION_REPO" -p "$archive" -p SHA256SUMS -D "$bin" --clobber 2>/dev/null \
+          && [ -f "$bin/$archive" ] && [ -f "$bin/SHA256SUMS" ]; then
+          # A download that does not match the release checksums stops the run.
+          sha=(sha256sum); command -v sha256sum >/dev/null || sha=(shasum -a 256)
+          (cd "$bin" && grep -E " [ *]?${archive}\$" SHA256SUMS | "${sha[@]}" -c -)
           tar -xzf "$bin/vuln-sentinel-${target}.tar.gz" -C "$bin"
           echo "Using prebuilt vuln-sentinel ${tag} (${target})"
         else

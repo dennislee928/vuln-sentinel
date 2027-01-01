@@ -13,6 +13,11 @@ pub struct GitHub {
     token: String,
     #[cfg(test)]
     api: Option<String>,
+    /// Test double for github.com git and for OSV.
+    #[cfg(test)]
+    pub(crate) git: Option<String>,
+    #[cfg(test)]
+    pub(crate) osv: Option<String>,
 }
 
 impl GitHub {
@@ -22,7 +27,33 @@ impl GitHub {
             token,
             #[cfg(test)]
             api: None,
+            #[cfg(test)]
+            git: None,
+            #[cfg(test)]
+            osv: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_base(&self) -> String {
+        self.api.clone().unwrap_or_default()
+    }
+
+    /// Where a repository is cloned from and pushed to.
+    pub fn git_url(&self, repo: &str) -> String {
+        #[cfg(test)]
+        if let Some(base) = &self.git {
+            return format!("{base}/{repo}.git");
+        }
+        format!("https://github.com/{repo}.git")
+    }
+
+    pub fn osv_api(&self) -> &str {
+        #[cfg(test)]
+        if let Some(base) = &self.osv {
+            return base;
+        }
+        "https://api.osv.dev"
     }
 
     pub fn token(&self) -> &str {
@@ -114,7 +145,7 @@ impl GitHub {
 
     /// Raw file contents at `ref`, or `None` if missing.
     pub async fn raw_file(&self, repo: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
-        let p = format!("/repos/{repo}/contents/{}?ref={git_ref}", encode_path(path));
+        let p = format!("/repos/{repo}/contents/{}?ref={}", encode_path(path), encode_ref(git_ref));
         let r = self.send(Method::GET, &p, None, Some("application/vnd.github.raw+json")).await?;
         if r.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -182,13 +213,13 @@ impl GitHub {
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let r = self.send(Method::POST, path, Some(body), None).await?;
         let r = Self::check(r, path).await?;
-        Ok(r.json().await.unwrap_or(Value::Null))
+        r.json().await.with_context(|| format!("{path}: unreadable response"))
     }
 
     pub async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
         let r = self.send(Method::PATCH, path, Some(body), None).await?;
         let r = Self::check(r, path).await?;
-        Ok(r.json().await.unwrap_or(Value::Null))
+        r.json().await.with_context(|| format!("{path}: unreadable response"))
     }
 
     /// PUT with an empty body; returns the status code (callers decide what is fatal).
@@ -239,6 +270,11 @@ fn parse_next_link(link: &str) -> Option<String> {
     })
 }
 
+/// A branch name as one URL component.
+pub fn encode_ref(r: &str) -> String {
+    r.split('/').map(encode_path).collect::<Vec<_>>().join("%2F")
+}
+
 fn encode_path(p: &str) -> String {
     p.split('/')
         .map(|seg| {
@@ -260,6 +296,20 @@ pub(crate) mod tests {
     /// Return a local client and a server that records every request, including
     /// unexpected merge calls. Responses are consumed in order.
     pub fn mock(responses: Vec<String>) -> (GitHub, impl FnOnce() -> Vec<String>) {
+        let total = responses.len();
+        let mut responses = responses.into_iter();
+        let (gh, finish) = mock_with(move |_| {
+            responses.next().unwrap_or_else(|| "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into())
+        });
+        (gh, move || {
+            let requests = finish();
+            assert!(requests.len() >= total, "unused mock responses");
+            requests
+        })
+    }
+
+    /// Like [`mock`], but `answer` builds each response from the request.
+    pub fn mock_with(mut answer: impl FnMut(&str) -> String + Send + 'static) -> (GitHub, impl FnOnce() -> Vec<String>) {
         use std::io::{Read, Write};
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -274,7 +324,6 @@ pub(crate) mod tests {
         let stop = done.clone();
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            let mut responses = responses.into_iter();
             while !stop.load(Ordering::SeqCst) {
                 let (mut stream, _) = match listener.accept() {
                     Ok(s) => s,
@@ -284,6 +333,8 @@ pub(crate) mod tests {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // macOS hands down the listener's non-blocking mode.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut bytes = Vec::new();
                 let mut buf = [0; 4096];
@@ -303,11 +354,9 @@ pub(crate) mod tests {
                     }
                 }
                 requests.push(String::from_utf8(bytes).unwrap());
-                let response =
-                    responses.next().unwrap_or_else(|| "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+                let response = answer(requests.last().expect("just pushed"));
                 stream.write_all(response.replace("{base}", &base).as_bytes()).unwrap();
             }
-            assert_eq!(responses.count(), 0, "unused mock responses");
             requests
         });
         (gh, move || {
@@ -345,6 +394,14 @@ pub(crate) mod tests {
         finish();
     }
 
+    #[tokio::test]
+    async fn an_unreadable_write_response_is_an_error() {
+        let (gh, finish) = mock(vec![json_response("<html>", ""), json_response("<html>", "")]);
+        assert!(gh.post("/x", &Value::Null).await.is_err());
+        assert!(gh.patch("/x", &Value::Null).await.is_err());
+        finish();
+    }
+
     #[test]
     fn next_link() {
         let l = r#"<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=5>; rel="last""#;
@@ -355,5 +412,6 @@ pub(crate) mod tests {
     #[test]
     fn path_encoding() {
         assert_eq!(encode_path("a b/c+d.txt"), "a%20b/c%2Bd.txt");
+        assert_eq!(encode_ref("release/#1&x"), "release%2F%231%26x");
     }
 }
