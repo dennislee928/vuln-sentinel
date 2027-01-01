@@ -209,7 +209,6 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
         if !repos_with_issues.contains(&repo) {
             continue; // issues disabled or repo out of scope; tracked in the daily tracker only
         }
-        let mut existing = items.iter().find_map(|t| t.issue.clone());
         // What a person did with the issues is only known to GitHub.
         let live = items.iter().any(|t| t.status != Status::Resolved);
         if live && !cfg.dry_run && !cache.contains_key(&repo) {
@@ -234,19 +233,26 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                 }
             }
         }
-        // An issue closed as "not planned" is never touched again. Anything new
-        // for the package gets an issue of its own.
-        if let Some(issue) = existing.as_mut().filter(|i| found.iter().any(|f| f["number"] == i.number && not_planned(f))) {
-            (issue.open, issue.comment_due) = (false, false);
-            for item in state.group_mut(&group) {
-                item.issue = Some(issue.clone());
+        // An issue closed as "not planned" is never touched again, and neither
+        // is the issue of an accepted finding. The group's own issue is chosen
+        // without them, so anything new for the package gets one of its own.
+        let left: HashSet<u64> = found
+            .iter()
+            .filter(|i| not_planned(i))
+            .filter_map(|i| i["number"].as_u64())
+            .chain(items.iter().filter(|t| t.accepted).filter_map(|t| Some(t.issue.as_ref()?.number)))
+            .collect();
+        for item in state.group_mut(&group) {
+            if let Some(issue) = item.issue.as_mut().filter(|i| left.contains(&i.number)) {
+                (issue.open, issue.comment_due) = (false, false);
             }
-            existing = None;
         }
         items.retain(|t| !t.accepted);
         if items.is_empty() {
             continue;
         }
+        let existing =
+            items.iter().filter_map(|t| t.issue.clone()).filter(|i| !left.contains(&i.number)).max_by_key(|i| (i.open, i.number));
         let refs: Vec<&Tracked> = items.iter().collect();
         let open = items.iter().any(|t| t.status != Status::Resolved);
         let title = issue_title(&refs);
@@ -728,6 +734,73 @@ mod tests {
             assert_eq!(state.findings["GHSA-1"].issue.as_ref().unwrap().number, 7);
             assert_eq!(state.findings["GHSA-2"].issue.as_ref().unwrap().number, 8);
         }
+    }
+
+    #[tokio::test]
+    async fn the_new_issue_stays_the_groups_issue_until_it_is_closed() {
+        use crate::github::tests::{json_response, mock};
+        let old = on_issue_7("GHSA-1");
+        let seven = closed_issue(&[&old], "not_planned");
+        let listing = |eight: &[&Tracked]| {
+            let mut all = vec![seven.clone()];
+            if !eight.is_empty() {
+                let body = issue_body(&eight[0].group(), eight, &plain_cfg(None));
+                all.push(json!({"number": 8, "state": "open", "body": body}));
+            }
+            json_response(&json!(all).to_string(), "")
+        };
+        let repos = HashSet::from(["me/a".to_string()]);
+        // Resolved alone, or together with the accepted one. A finding fixed
+        // before issue 7 was closed still points at it.
+        for all_gone in [false, true] {
+            let new = t("GHSA-2", "HIGH", Some("6.0.0"), Status::Open);
+            let mut earlier = on_issue_7("GHSA-0");
+            earlier.status = Status::Resolved;
+            let mut state = state_of(&[&old, &earlier, &new]);
+            let created = json_response(r#"{"number":8,"html_url":"u8"}"#, "");
+            let (gh, finish) = mock(vec![listing(&[]), json_response("{}", ""), created]);
+            sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+            finish();
+
+            let (gh, finish) = mock(vec![listing(&[&new])]);
+            let stats = sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+            assert_eq!((stats.created, stats.reopened, stats.closed), (0, 0, 0));
+            let requests = finish();
+            assert!(requests.len() == 1 && requests[0].starts_with("GET "), "{requests:?}");
+
+            for (id, item) in state.findings.iter_mut() {
+                if id == "GHSA-2" || all_gone {
+                    item.status = Status::Resolved;
+                }
+            }
+            let mut replies = vec![json_response("{}", ""), json_response("{}", "")];
+            if !all_gone {
+                replies.insert(0, listing(&[&new]));
+            }
+            let (gh, finish) = mock(replies);
+            assert_eq!(sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap().closed, 1);
+            let requests = finish();
+            assert!(requests.iter().all(|r| !r.contains("/issues/7")), "{requests:?}");
+            assert!(
+                requests.iter().any(|r| r.starts_with("PATCH /repos/me/a/issues/8 ") && r.contains(r#""state":"closed""#)),
+                "{requests:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_issue_is_left_alone_when_the_issues_cannot_be_listed() {
+        use crate::github::tests::mock;
+        let forbidden = || "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
+        let mut old = on_issue_7("GHSA-1");
+        old.accepted = true;
+        let mut earlier = on_issue_7("GHSA-0");
+        earlier.status = Status::Resolved;
+        let mut state = state_of(&[&old, &earlier, &t("GHSA-2", "HIGH", Some("6.0.0"), Status::Open)]);
+        let (gh, finish) = mock(vec![forbidden()]);
+        let stats = sync(&gh, &mut state, &["me/a".to_string()].into(), &plain_cfg(None)).await.unwrap();
+        assert_eq!((stats.created, stats.deferred), (0, 1));
+        assert_eq!(finish().len(), 1);
     }
 
     #[tokio::test]
