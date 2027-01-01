@@ -77,14 +77,21 @@ A source that is missing its key, or that errors, is shown in the report as *ski
 
 ## Supported lockfiles and fixers
 
-All of these are scanned and get issues. `fix` and `run` open fix PRs with each one's own fixer. When fixing and pushing run in [separate jobs](#fixing-and-pushing-in-separate-jobs), only these four are upgraded:
+`fix` and `run` use these fixers:
 
 | Ecosystem | Files | Fix |
 |---|---|---|
 | Rust | `Cargo.lock` | `cargo update -p name@old --precise fixed` |
-| npm | `package-lock.json` (version 3) | bump the direct dependency or add `overrides`, then regenerate the lockfile with scripts disabled |
+| npm / Yarn / pnpm | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` | bump the direct dependency, or add `overrides` / `resolutions` / `pnpm.overrides`, then regenerate the lockfile with scripts disabled |
 | Go | `go.mod` | `go get mod@fixed && go mod tidy` |
-| Python | `requirements*.txt` without file hashes | rewrite the pin |
+| Python | `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`* | rewrite the pin / `poetry update --lock` / `uv lock --upgrade-package` |
+| Ruby | `Gemfile.lock` | `bundle lock --update name` |
+| PHP | `composer.lock` | `composer update name --with-dependencies --no-install` |
+| Dart | `pubspec.lock` | `dart pub upgrade name` |
+
+\* Scanned only. When no fix exists, or the fixer can't apply one, the issue gets a note.
+
+When fixing and pushing run in [separate jobs](#fixing-and-pushing-in-separate-jobs), only `Cargo.lock`, `package-lock.json` (version 3), `go.mod` and `requirements*.txt` without file hashes are upgraded.
 
 A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone.
 
