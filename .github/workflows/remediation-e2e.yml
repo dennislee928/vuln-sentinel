@@ -19,7 +19,7 @@ on:
         options: [identity, plant, remediate, verify]
         default: identity
       state-run-id:
-        description: Remediation run ID whose state to verify (required for verify)
+        description: ID of a successful remediate run, whose state to verify (required for verify)
         type: string
         default: ''
 
@@ -189,6 +189,7 @@ jobs:
         with:
           name: remediation-e2e-prepared
       - name: Unpack state, unchanged since the prepare job
+        id: unpack
         env:
           SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
@@ -221,12 +222,22 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
         run: python3 scripts/check-remediation-e2e.py proposed
+      # The verify phase accepts only what is signed here.
+      - name: Sign the state
+        id: sign
+        if: always() && steps.unpack.outcome == 'success'
+        env:
+          VS_APP_PRIVATE_KEY: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+        run: target/release/vuln-sentinel state-sign --repos "$TEST_REPO" --run-id "$GITHUB_RUN_ID"
       # overwrite: the build job must not be able to claim these names first.
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Upload the signed state
+        if: always() && steps.sign.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
           name: remediation-e2e-state
-          path: state/findings.json
+          path: |
+            state/findings.json
+            state/findings.sig
           if-no-files-found: error
           overwrite: true
       - uses: actions/upload-artifact@v4
@@ -245,14 +256,12 @@ jobs:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - run: cargo build --release --locked
-      - name: Restore findings from the remediation run
+      - name: Restore the signed findings of a successful remediation run
         env:
           GH_TOKEN: ${{ github.token }}
           STATE_RUN_ID: ${{ inputs.state-run-id }}
-        run: |
-          set -euo pipefail
-          [[ "$STATE_RUN_ID" =~ ^[0-9]+$ ]]
-          gh run download "$STATE_RUN_ID" -R "$GITHUB_REPOSITORY" --name remediation-e2e-state --dir state
+          VS_APP_PRIVATE_KEY: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+        run: scripts/restore-e2e-state.sh
       - name: Generate a token that can close issues
         id: bot
         uses: actions/create-github-app-token@v2
@@ -277,6 +286,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: remediation-e2e-state
+          name: remediation-e2e-verified-state
           path: state/findings.json
           if-no-files-found: error

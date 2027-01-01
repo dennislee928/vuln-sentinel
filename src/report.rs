@@ -82,6 +82,8 @@ pub fn render(date: &str, c: &Collection, state: &State) -> String {
             let f = &v[0].finding;
             let status = if v.iter().all(|t| t.status == Status::Resolved) {
                 "🟢 resolved"
+            } else if v.iter().all(|t| t.status == Status::Resolved || t.accepted) {
+                "⚪ accepted, not fixed"
             } else if v.iter().any(|t| t.status == Status::FixProposed) {
                 "🟡 fix proposed"
             } else {

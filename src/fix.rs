@@ -570,7 +570,7 @@ fn still_vulnerable(root: &Path, file: &str, g: &Group, old: &[String]) -> bool 
 /// and the findings (by state key) that only a major upgrade fixes.
 fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>, Vec<String>, Vec<(String, String)>) {
     let mut by: BTreeMap<String, Vec<&Tracked>> = BTreeMap::new();
-    for t in items.iter().filter(|t| t.finding.repo == repo && t.status != Status::Resolved) {
+    for t in items.iter().filter(|t| t.finding.repo == repo && t.status != Status::Resolved && !t.accepted) {
         by.entry(t.group()).or_default().push(t);
     }
     // FixProposed groups are re-applied too: the fix branch is rebuilt from the default branch on every run.
@@ -729,7 +729,7 @@ async fn same_as_remote_app_push(dir: &Path, remote: &str, branch: &str, auth: &
 /// repository gets a turn instead of always the alphabetically first ones.
 fn repo_order(items: &[&Tracked]) -> Vec<String> {
     let mut tries: BTreeMap<&str, u32> = BTreeMap::new();
-    for t in items.iter().filter(|t| matches!(t.status, Status::Open | Status::FixProposed)) {
+    for t in items.iter().filter(|t| matches!(t.status, Status::Open | Status::FixProposed) && !t.accepted) {
         let e = tries.entry(t.finding.repo.as_str()).or_insert(u32::MAX);
         *e = (*e).min(t.fix_attempts);
     }
@@ -1169,7 +1169,8 @@ fn propose(state: &mut State, name: &str, fixed: &[(String, String, String)], pr
     }
     for (key, line, file) in fixed {
         for t in state.group_mut(key) {
-            if matches!(t.status, Status::Open | Status::FixProposed) && &t.finding.file == file && in_line(&t.finding, line) {
+            if matches!(t.status, Status::Open | Status::FixProposed) && !t.accepted && &t.finding.file == file && in_line(&t.finding, line)
+            {
                 t.status = Status::FixProposed;
                 t.pr = Some(pr_ref.clone());
                 t.note = None;
@@ -1481,6 +1482,7 @@ mod tests {
                 pr: Some(PrRef { number: 1, url: String::new(), auto_merge: true, review_asked: None }),
                 fix_attempts: 1,
                 note: None,
+                accepted: false,
             },
         );
         let mut cfg = FixCfg {
@@ -2147,6 +2149,30 @@ mod tests {
         }
         let (_, body) = pr_text(&state, "o/r", 1, false);
         assert!(body.contains("| `p` | Go | `1.5.0` | 1 |"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_finding_gets_no_fix_pull_request() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("requirements.txt", "p==1.0.0\n")]);
+        let mut state = open_in(&["requirements.txt"]);
+        state.findings.values_mut().for_each(|t| t.accepted = true);
+        let (stats, requests) = stage_run(root.path(), &mut state, Stage::Both, vec![]).await;
+        assert!(stats.repos_attempted == 0 && stats.errors == 0 && requests.is_empty());
+        assert!(git(&remote, &["branch", "--list", "fix"]).is_empty());
+        assert!(repo_order(&state.findings.values().collect::<Vec<_>>()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_finding_is_left_beside_one_that_is_fixed() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("requirements.txt", "p==1.0.0\n"), ("sub/requirements.txt", "p==1.0.0\n")]);
+        let mut state = open_in(&["requirements.txt", "sub/requirements.txt"]);
+        state.findings.values_mut().filter(|t| t.finding.file.starts_with("sub/")).for_each(|t| t.accepted = true);
+        let (stats, _) = stage_run(root.path(), &mut state, Stage::Both, opened_pr()).await;
+        assert_eq!((stats.errors, stats.prs_opened), (0, 1));
+        assert_eq!(git(&remote, &["show", "fix:sub/requirements.txt"]), "p==1.0.0\n");
+        assert!(state.findings.values().all(|t| t.accepted == (t.status == Status::Open)), "{:?}", state.findings);
     }
 
     async fn fix_repo_for_test(gh: &GitHub, state: &mut State, repo: &Repo, cfg: &FixCfg) -> Result<()> {

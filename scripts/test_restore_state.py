@@ -66,6 +66,45 @@ class RestoreState(unittest.TestCase):
         self.assertIn("no run has published a signed state", out)
 
 
+LAB_GH = r"""#!/usr/bin/env bash
+case "$1 $2" in
+  "run view") echo "$CONCLUSION" ;;
+  "run download")
+    while [[ "$1" != -D ]]; do shift; done
+    echo "state of the run" > "$2/findings.json" ;;
+esac
+"""
+
+
+class RestoreLabState(unittest.TestCase):
+    def restore(self, run_id, conclusion, artifact):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            for name, text in (("gh", LAB_GH), ("verifier", VERIFY)):
+                (tmp / name).write_text(text)
+                (tmp / name).chmod(0o755)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "TEST_REPO": "o/lab", "GITHUB_REPOSITORY": "o/ops", "STATE_RUN_ID": run_id,
+                   "VS_BIN": str(tmp / "verifier"), "CONCLUSION": conclusion, "ARTIFACT": artifact, "HOME": str(tmp)}
+            code = subprocess.run(["bash", str(ROOT / "scripts/restore-e2e-state.sh")], cwd=tmp, env=env,
+                                  capture_output=True).returncode
+            return code == 0, (tmp / "state/findings.json").exists()
+
+    def test_only_a_signed_state_of_a_successful_run_is_used(self):
+        self.assertEqual(self.restore("20", "success", "good"), (True, True))
+        self.assertEqual(self.restore("20", "success", "forged"), (False, False))
+        for conclusion in ("failure", "cancelled", ""):
+            self.assertEqual(self.restore("20", conclusion, "good"), (False, False), conclusion)
+        self.assertEqual(self.restore("20; true", "success", "good"), (False, False))
+
+    def test_the_workflow_signs_in_publish_and_checks_in_verify(self):
+        text = (ROOT / ".github/workflows/remediation-e2e.yml").read_text()
+        publish = text[text.index("\n  publish:\n"):text.index("\n  verify:\n")]
+        self.assertIn("state-sign", publish)
+        self.assertIn("if: always() && steps.sign.outcome == 'success'", publish)
+        self.assertIn("run: scripts/restore-e2e-state.sh", text[text.index("\n  verify:\n"):])
+        self.assertEqual(text.count("name: remediation-e2e-state\n"), 1)
+
+
 class TheWorkflowAndTheScriptAgree(unittest.TestCase):
     def test_the_script_looks_for_the_upload_step_by_its_name(self):
         text = (ROOT / ".github/workflows/fix-target.yml").read_text()

@@ -6,7 +6,7 @@ use crate::state::{distinct_vulns, IssueRef, State, Status, Tracked};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 
@@ -165,9 +165,9 @@ async fn give_up_on_unclosable(gh: &GitHub, state: &mut State, repos_with_issues
     }
 }
 
-async fn existing_issues(gh: &GitHub, repo: &str) -> Result<HashMap<String, Value>> {
+async fn existing_issues(gh: &GitHub, repo: &str) -> Result<HashMap<String, Vec<Value>>> {
     let items = gh.paginate_all(&format!("/repos/{repo}/issues?labels={LABEL}&state=all&per_page=100"), None, 20).await?;
-    let mut m = HashMap::new();
+    let mut m: HashMap<String, Vec<Value>> = HashMap::new();
     for i in items {
         if i.get("pull_request").is_some() {
             continue;
@@ -175,11 +175,22 @@ async fn existing_issues(gh: &GitHub, repo: &str) -> Result<HashMap<String, Valu
         let body = i["body"].as_str().unwrap_or_default();
         if let Some(rest) = body.split("<!-- vuln-sentinel:").nth(1) {
             if let Some(g) = rest.split(" -->").next() {
-                m.insert(g.to_string(), i.clone());
+                m.entry(g.to_string()).or_default().push(i.clone());
             }
         }
     }
     Ok(m)
+}
+
+/// Closed by a person who decided to live with what it lists.
+fn not_planned(issue: &Value) -> bool {
+    issue["state"] == "closed" && issue["state_reason"] == "not_planned"
+}
+
+/// The vulnerabilities an issue's table showed as still present. One that turned
+/// up after the issue was closed is not in it, so it is not accepted with them.
+fn listed(issue: &Value) -> impl Iterator<Item = &str> {
+    issue["body"].as_str().unwrap_or_default().lines().filter_map(|l| l.strip_prefix("| ⚠️ | [")?.split(']').next())
 }
 
 /// Create/update/close per-package issues so they mirror state.
@@ -189,17 +200,54 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
         give_up_on_unclosable(gh, state, repos_with_issues).await;
     }
     let groups: Vec<(String, Vec<Tracked>)> = state.groups().into_iter().map(|(g, v)| (g, v.into_iter().cloned().collect())).collect();
-    let mut cache: HashMap<String, HashMap<String, Value>> = HashMap::new();
+    let mut cache: HashMap<String, HashMap<String, Vec<Value>>> = HashMap::new();
     let mut labelled: HashSet<String> = HashSet::new();
 
-    for (group, items) in groups {
-        let refs: Vec<&Tracked> = items.iter().collect();
+    for (group, mut items) in groups {
         let repo = items[0].finding.repo.clone();
-        let open = items.iter().any(|t| t.status != Status::Resolved);
-        let existing = items.iter().find_map(|t| t.issue.clone());
         if !repos_with_issues.contains(&repo) {
             continue; // issues disabled or repo out of scope; tracked in the daily tracker only
         }
+        let mut existing = items.iter().find_map(|t| t.issue.clone());
+        // What a person did with the issues is only known to GitHub.
+        let live = items.iter().any(|t| t.status != Status::Resolved);
+        if live && !cfg.dry_run && !cache.contains_key(&repo) {
+            match existing_issues(gh, &repo).await {
+                Ok(found) => {
+                    cache.insert(repo.clone(), found);
+                }
+                // What was accepted before stays accepted.
+                Err(e) => tracing::warn!("cannot list issues of {repo}, so not checking for closed ones: {e:#}"),
+            }
+        }
+        let found: &[Value] = cache.get(&repo).and_then(|issues| issues.get(&group)).map_or(&[], Vec::as_slice);
+        if live && cache.contains_key(&repo) {
+            let accepted: HashSet<&str> = found.iter().filter(|i| not_planned(i)).flat_map(listed).collect();
+            for item in &mut items {
+                item.accepted = accepted.contains(item.finding.vuln_id.as_str());
+            }
+            for item in state.group_mut(&group) {
+                item.accepted = accepted.contains(item.finding.vuln_id.as_str());
+                if item.accepted && item.status == Status::FixProposed {
+                    (item.status, item.pr) = (Status::Open, None);
+                }
+            }
+        }
+        // An issue closed as "not planned" is never touched again. Anything new
+        // for the package gets an issue of its own.
+        if let Some(issue) = existing.as_mut().filter(|i| found.iter().any(|f| f["number"] == i.number && not_planned(f))) {
+            (issue.open, issue.comment_due) = (false, false);
+            for item in state.group_mut(&group) {
+                item.issue = Some(issue.clone());
+            }
+            existing = None;
+        }
+        items.retain(|t| !t.accepted);
+        if items.is_empty() {
+            continue;
+        }
+        let refs: Vec<&Tracked> = items.iter().collect();
+        let open = items.iter().any(|t| t.status != Status::Resolved);
         let title = issue_title(&refs);
         let body = issue_body(&group, &refs, cfg);
         let h = hash(&format!("{title}\n{body}"));
@@ -212,20 +260,13 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                     tracing::info!("[dry-run] would open issue in {repo}: {title}");
                     continue;
                 }
+                // Unknown is not "none": creating now could duplicate.
                 if !cache.contains_key(&repo) {
-                    match existing_issues(gh, &repo).await {
-                        Ok(found) => {
-                            cache.insert(repo.clone(), found);
-                        }
-                        // Unknown is not "none": creating now could duplicate.
-                        Err(e) => {
-                            tracing::warn!("cannot list issues; not creating any for this group: {e:#}");
-                            stats.deferred += 1;
-                            continue;
-                        }
-                    }
+                    stats.deferred += 1;
+                    continue;
                 }
-                if let Some(i) = cache[&repo].get(&group) {
+                let adoptable = found.iter().filter(|i| !not_planned(i));
+                if let Some(i) = adoptable.max_by_key(|i| (i["state"] == "open", i["number"].as_u64())) {
                     Some(IssueRef {
                         repo: repo.clone(),
                         number: i["number"].as_u64().unwrap_or(0),
@@ -260,7 +301,7 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                                 open: true,
                                 comment_due: false,
                             };
-                            for t in state.group_mut(&group) {
+                            for t in state.group_mut(&group).filter(|t| !t.accepted) {
                                 t.issue = Some(i.clone());
                             }
                             continue;
@@ -277,21 +318,10 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
         if cfg.dry_run {
             continue;
         }
-        // A person may have closed it. Only a scan that no longer finds the flaw
-        // closes an issue, so one closed by hand is opened again.
-        if open && issue.open {
-            if !cache.contains_key(&repo) {
-                match existing_issues(gh, &repo).await {
-                    Ok(found) => {
-                        cache.insert(repo.clone(), found);
-                    }
-                    Err(e) => tracing::warn!("cannot list issues, so not checking for closed ones: {e:#}"),
-                }
-            }
-            let found = cache.get(&repo).and_then(|issues| issues.get(&group));
-            if found.is_some_and(|i| i["number"] == issue.number && i["state"] == "closed") {
-                issue.open = false;
-            }
+        // A person may have closed it as done. Only a scan that no longer finds
+        // the flaw closes an issue, so it is opened again.
+        if open && found.iter().any(|i| i["number"] == issue.number && i["state"] == "closed") {
+            issue.open = false;
         }
         let path = format!("/repos/{repo}/issues/{}", issue.number);
         let desired_state = if open { "open" } else { "closed" };
@@ -335,7 +365,7 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                 Err(e) => tracing::warn!("cannot comment on {path}: {e:#}"),
             }
         }
-        for t in state.group_mut(&group) {
+        for t in state.group_mut(&group).filter(|t| !t.accepted) {
             t.issue = (!deleted).then(|| issue.clone());
         }
     }
@@ -349,7 +379,7 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
     let mut groups: Vec<(String, Vec<&Tracked>)> = state
         .groups()
         .into_iter()
-        .map(|(g, v)| (g, v.into_iter().filter(|t| t.status != Status::Resolved).collect::<Vec<_>>()))
+        .map(|(g, v)| (g, v.into_iter().filter(|t| t.status != Status::Resolved && !t.accepted).collect::<Vec<_>>()))
         .filter(|(_, v)| !v.is_empty())
         .collect();
     groups.sort_by_key(|(g, v)| (std::cmp::Reverse(severity_rank(Some(top_severity(v)))), g.clone()));
@@ -379,6 +409,24 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
         }
         body.push_str(&line);
     }
+    let mut accepted: BTreeMap<String, Vec<&Tracked>> = BTreeMap::new();
+    for t in state.unresolved().filter(|t| t.accepted) {
+        accepted.entry(t.group()).or_default().push(t);
+    }
+    if !accepted.is_empty() {
+        body.push_str("\n**Accepted, not fixed** (issue closed as \"not planned\"):\n\n");
+    }
+    for v in accepted.values() {
+        let f = &v[0].finding;
+        let ids: BTreeSet<&str> = v.iter().map(|t| t.finding.vuln_id.as_str()).collect();
+        let link = v.iter().find_map(|t| t.issue.as_ref()).map(|i| format!(" — {}", i.url)).unwrap_or_default();
+        let line = format!("- `{}` {} `{}`: {}{link}\n", f.repo, f.ecosystem, f.package, ids.into_iter().collect::<Vec<_>>().join(", "));
+        if body.len() + line.len() > 64_000 {
+            body.push_str("- … (truncated; see the daily report)\n");
+            break;
+        }
+        body.push_str(&line);
+    }
     let title = "🛡️ vuln-sentinel tracker";
     if cfg.dry_run {
         tracing::info!("[dry-run] tracker {repo}: {open} unresolved");
@@ -388,7 +436,7 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
     let mut number = state.tracker_issue;
     if number.is_none() {
         // A failed lookup is an error, not "no tracker yet".
-        number = existing_issues(gh, repo).await?.get(TRACKER).and_then(|i| i["number"].as_u64());
+        number = existing_issues(gh, repo).await?.get(TRACKER).and_then(|all| all.first()?["number"].as_u64());
     } else if state.tracker_hash == h {
         return Ok(());
     }
@@ -403,7 +451,7 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
                 return Ok(());
             }
         }
-        None if open == 0 => return Ok(()),
+        None if open == 0 && accepted.is_empty() => return Ok(()),
         None => {
             let _ = gh.post_idempotent(&format!("/repos/{repo}/labels"), &json!({"name": LABEL, "color": "b60205"})).await;
             let v = gh.post(&format!("/repos/{repo}/issues"), &json!({"title": title, "body": body, "labels": [LABEL]})).await?;
@@ -445,6 +493,7 @@ mod tests {
             pr: None,
             fix_attempts: 0,
             note: None,
+            accepted: false,
         }
     }
 
@@ -595,6 +644,102 @@ mod tests {
         assert_eq!(sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap().reopened, 1);
         let requests = finish();
         assert!(requests[1].starts_with("PATCH ") && requests[1].contains(r#""state":"open""#), "{requests:?}");
+    }
+
+    /// Issue 7 as it was written for `items`, and closed with `reason`.
+    fn closed_issue(items: &[&Tracked], reason: &str) -> Value {
+        let body = issue_body(&items[0].group(), items, &plain_cfg(None));
+        json!({"number": 7, "state": "closed", "state_reason": reason, "body": body})
+    }
+
+    /// A finding recorded on issue 7, which the state still believes open.
+    fn on_issue_7(vuln: &str) -> Tracked {
+        let mut item = t(vuln, "HIGH", Some("6.0.0"), Status::Open);
+        item.issue = Some(IssueRef { repo: "me/a".into(), number: 7, url: "u7".into(), body_hash: 0, open: true, comment_due: false });
+        item
+    }
+
+    fn state_of(items: &[&Tracked]) -> State {
+        let mut state = State::default();
+        for item in items {
+            state.findings.insert(item.finding.vuln_id.clone(), (*item).clone());
+        }
+        state
+    }
+
+    #[tokio::test]
+    async fn an_issue_closed_as_not_planned_stays_closed() {
+        use crate::github::tests::{json_response, mock};
+        let item = on_issue_7("GHSA-1");
+        let listing = || json_response(&json!([closed_issue(&[&item], "not_planned")]).to_string(), "");
+        let repos = HashSet::from(["me/a".to_string()]);
+        // Also with a state that has lost the issue, as after a rebuild.
+        let mut lost = item.clone();
+        lost.issue = None;
+        for start in [&item, &lost] {
+            let mut state = state_of(&[start]);
+            let (gh, finish) = mock(vec![listing(), listing()]);
+            for _ in 0..2 {
+                let stats = sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+                assert_eq!((stats.created, stats.reopened, stats.updated, stats.closed), (0, 0, 0, 0));
+            }
+            let requests = finish();
+            assert!(requests.len() == 2 && requests.iter().all(|r| r.starts_with("GET ")), "{requests:?}");
+            let kept = &state.findings["GHSA-1"];
+            assert!(kept.accepted && kept.status == Status::Open && !kept.issue.as_ref().is_some_and(|i| i.open), "{kept:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issue_closed_as_completed_is_still_reopened() {
+        use crate::github::tests::{json_response, mock};
+        let item = on_issue_7("GHSA-1");
+        let mut state = state_of(&[&item]);
+        let (gh, finish) =
+            mock(vec![json_response(&json!([closed_issue(&[&item], "completed")]).to_string(), ""), json_response("{}", "")]);
+        let stats = sync(&gh, &mut state, &["me/a".to_string()].into(), &plain_cfg(None)).await.unwrap();
+        assert_eq!(stats.reopened, 1);
+        assert!(finish()[1].contains(r#""state":"open""#));
+        assert!(!state.findings["GHSA-1"].accepted);
+    }
+
+    #[tokio::test]
+    async fn a_later_advisory_for_an_accepted_package_is_a_new_finding() {
+        use crate::github::tests::{json_response, mock};
+        let old = on_issue_7("GHSA-1");
+        let new = t("GHSA-2", "HIGH", Some("6.0.0"), Status::Open);
+        // The state may already have put the new one on the old issue.
+        let mut moved = new.clone();
+        moved.issue = old.issue.clone();
+        for new in [&new, &moved] {
+            let mut state = state_of(&[&old, new]);
+            let (gh, finish) = mock(vec![
+                json_response(&json!([closed_issue(&[&old], "not_planned")]).to_string(), ""),
+                json_response("{}", ""),
+                json_response(r#"{"number":8,"html_url":"u8"}"#, ""),
+            ]);
+            let stats = sync(&gh, &mut state, &["me/a".to_string()].into(), &plain_cfg(None)).await.unwrap();
+            assert_eq!((stats.created, stats.reopened), (1, 0));
+            let requests = finish();
+            assert!(requests.iter().all(|r| !r.contains("/issues/7")), "{requests:?}");
+            assert!(requests[2].contains("GHSA-2") && !requests[2].contains("GHSA-1"), "{}", requests[2]);
+            assert!(state.findings["GHSA-1"].accepted && !state.findings["GHSA-2"].accepted);
+            assert_eq!(state.findings["GHSA-1"].issue.as_ref().unwrap().number, 7);
+            assert_eq!(state.findings["GHSA-2"].issue.as_ref().unwrap().number, 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tracker_lists_an_accepted_finding_as_accepted() {
+        use crate::github::tests::{json_response, mock};
+        let mut item = on_issue_7("GHSA-1");
+        item.accepted = true;
+        let mut state = state_of(&[&item]);
+        let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response(r#"{"number":1}"#, "")]);
+        sync_tracker(&gh, &mut state, &plain_cfg(Some("o/ops"))).await.unwrap();
+        let body = finish().remove(2);
+        assert!(body.contains("**0** unresolved findings") && body.contains("Accepted, not fixed"), "{body}");
+        assert!(body.contains("`undici`: GHSA-1"), "{body}");
     }
 
     #[test]

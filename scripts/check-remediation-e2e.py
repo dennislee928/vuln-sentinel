@@ -40,9 +40,12 @@ if phase == "proposed":
     require(not pr["merged"] and pr["state"] == "open", "PR must await human approval")
     require("dennislee928" in {r["login"] for r in pr["requested_reviewers"]}, "Missing human reviewer")
     require(all(t["status"] == "fix_proposed" for t in findings), "Fix not proposed")
+    # A name is free text; the address carries the App's account id.
     bot = "vuln-sentinel-fix-bot[bot]"
+    email = "358770742+vuln-sentinel-fix-bot[bot]@users.noreply.github.com"
     commits = api(f"repos/{repo}/pulls/{pr_number}/commits?per_page=100")
-    require(all(c["commit"][role]["name"] == bot for c in commits for role in ("author", "committer")),
+    require(commits and all((c["commit"][role]["name"], c["commit"][role]["email"]) == (bot, email)
+                            for c in commits for role in ("author", "committer")),
             "A commit of the fix PR is not authored and committed by the App")
 else:
     require(pr["merged"], "Human must approve and merge before verification")

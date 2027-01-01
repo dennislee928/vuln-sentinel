@@ -99,6 +99,60 @@ class RolloutPreflight(unittest.TestCase):
         self.assertTrue(all("--dry-run" in line for line in fixes), fixes)
 
 
+class IdentityJobTest(unittest.TestCase):
+    """The first step of the trial writes nothing, and could not."""
+
+    def test_the_identity_token_can_only_read_contents(self):
+        workflow = (ROOT / ".github/workflows/remediation-e2e.yml").read_text()
+        job = re.split(r"\n(?=  \w+:\n)", workflow.split("\n  identity:\n", 1)[1])[0]
+        # Without any `permission-` input the token gets everything the App holds.
+        self.assertEqual(re.findall(r"permission-[\w-]+:.*", job), ["permission-contents: read"])
+        self.assertEqual(job.count("create-github-app-token"), 1)
+        self.assertNotIn(": write", job)
+        self.assertNotIn(": write", workflow.split("\njobs:\n", 1)[0])
+
+
+class ProposedCommitsTest(unittest.TestCase):
+    """check-remediation-e2e.py proposed, against a fake gh."""
+
+    BOT = "vuln-sentinel-fix-bot[bot]"
+    EMAIL = "358770742+vuln-sentinel-fix-bot[bot]@users.noreply.github.com"
+
+    def check(self, **change):
+        repo = "dennislee928/vuln-sentinel-e2e-lab"
+        pr = {"user": {"login": self.BOT}, "auto_merge": None, "assignees": [{"login": "dennislee928"}], "merged": False,
+              "state": "open", "requested_reviewers": [{"login": "dennislee928"}], "html_url": "u", "head": {"sha": "abc"}}
+        who = {"name": self.BOT, "email": self.EMAIL}
+        commit = {"author": dict(who), "committer": dict(who)}
+        for role, fields in change.items():
+            commit[role].update(fields)
+        answers = {f"repos/{repo}/pulls/1": pr, f"repos/{repo}/pulls/1/commits?per_page=100": [{"commit": commit}],
+                   f"repos/{repo}/issues/2": {"state": "open"}}
+        finding = {"finding": {"repo": repo, "package": "minimist"}, "status": "fix_proposed", "pr": {"number": 1},
+                   "issue": {"number": 2}}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "state").mkdir()
+            (tmp / "state/findings.json").write_text(json.dumps({"findings": {"k": finding}, "days": {}}))
+            (tmp / "answers.json").write_text(json.dumps(answers))
+            (tmp / "gh").write_text(f"#!{sys.executable}\nimport json,sys\n"
+                                    f"print(json.dumps(json.load(open('{tmp}/answers.json'))[sys.argv[2]]))\n")
+            (tmp / "gh").chmod(0o755)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "TEST_REPO": repo, "TARGET_PACKAGE": "minimist", "HOME": str(tmp)}
+            return subprocess.run([sys.executable, str(ROOT / "scripts/check-remediation-e2e.py"), "proposed"],
+                                  cwd=tmp, env=env, capture_output=True, text=True)
+
+    def test_only_the_apps_own_name_and_address_pass(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for role in ("author", "committer"):
+            for field, value in (("name", "someone"), ("email", "someone@example.org"),
+                                 ("email", "1+vuln-sentinel-fix-bot[bot]@users.noreply.github.com")):
+                result = self.check(**{role: {field: value}})
+                self.assertNotEqual(result.returncode, 0, f"{role} {field} {value}")
+                self.assertIn("not authored and committed by the App", result.stderr)
+
+
 class SeparatedJobsTest(unittest.TestCase):
     """The job that runs repository code gets no secret and can only read."""
 
