@@ -23,10 +23,22 @@ pub struct ScanResult {
     pub findings: Vec<Finding>,
 }
 
+/// Dependencies of one repository, and why the list may be incomplete. Findings
+/// of an incompletely read repository must not be marked resolved.
+#[derive(Debug, Default)]
+pub struct RepoDeps {
+    pub deps: Vec<Dep>,
+    pub incomplete: Vec<String>,
+}
+
 /// List dependency files on the default branch and parse them.
-pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<Vec<Dep>> {
+pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
     let tree: Option<Value> = gh.get_opt(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, repo.default_branch)).await?;
-    let Some(tree) = tree else { return Ok(vec![]) }; // empty repository
+    let mut out = RepoDeps::default();
+    let Some(tree) = tree else { return Ok(out) }; // empty repository
+    if tree["truncated"] == true {
+        out.incomplete.push("GitHub truncated the file tree".into());
+    }
     let paths: Vec<String> = tree["tree"]
         .as_array()
         .into_iter()
@@ -34,22 +46,27 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<Vec<Dep>> {
         .filter(|e| e["type"] == "blob")
         .filter_map(|e| e["path"].as_str())
         .filter(|p| lockfiles::kind(p).is_some())
-        .take(MAX_LOCKFILES_PER_REPO)
         .map(str::to_string)
         .collect();
-    let mut deps = Vec::new();
-    for p in paths {
-        if let Some(content) = gh.raw_file(&repo.full_name, &p, &repo.default_branch).await? {
-            deps.extend(lockfiles::parse(&p, &content));
+    if paths.len() > MAX_LOCKFILES_PER_REPO {
+        out.incomplete.push(format!("more than {MAX_LOCKFILES_PER_REPO} dependency files"));
+    }
+    for p in paths.into_iter().take(MAX_LOCKFILES_PER_REPO) {
+        match gh.raw_file(&repo.full_name, &p, &repo.default_branch).await? {
+            Some(content) => match lockfiles::parse(&p, &content) {
+                Ok(deps) => out.deps.extend(deps),
+                Err(_) => out.incomplete.push(format!("cannot parse {p}")),
+            },
+            None => out.incomplete.push(format!("cannot read {p}")),
         }
     }
-    Ok(deps)
+    Ok(out)
 }
 
 /// Scan repositories concurrently. `today_ids` marks findings whose vuln (or
 /// alias) was among today's collected advisories.
 pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids: &HashSet<String>, concurrency: usize) -> ScanResult {
-    let per_repo: Vec<(String, Result<Vec<Dep>>)> = stream::iter(repos.iter())
+    let per_repo: Vec<(String, Result<RepoDeps>)> = stream::iter(repos.iter())
         .map(|r| async move { (r.full_name.clone(), repo_deps(gh, r).await) })
         .buffer_unordered(concurrency)
         .collect()
@@ -58,7 +75,9 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
     let mut all: Vec<(String, Dep)> = Vec::new();
     for (name, r) in per_repo {
         match r {
-            Ok(deps) => {
+            Ok(RepoDeps { deps, incomplete }) => {
+                // "name: reason" keeps the repository out of the resolved set.
+                res.errors.extend(incomplete.into_iter().map(|why| format!("{name}: {why}")));
                 if !deps.is_empty() {
                     res.repos_with_lockfiles += 1;
                 }
@@ -74,4 +93,49 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
     }
     res.findings.sort_by_key(|f| f.key());
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::tests::{json_response, mock};
+
+    fn repo() -> Repo {
+        Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_unparseable_and_capped_repositories_are_incomplete() {
+        let blobs = |paths: &[String], truncated: bool| {
+            let tree: Vec<Value> = paths.iter().map(|p| serde_json::json!({"type": "blob", "path": p})).collect();
+            json_response(&serde_json::json!({"tree": tree, "truncated": truncated}).to_string(), "")
+        };
+        let good = json_response(r#"{"packages":{"node_modules/a":{"version":"1.0.0"}}}"#, "");
+        let (gh, finish) = mock(vec![blobs(&["package-lock.json".into()], true), good.clone()]);
+        let r = repo_deps(&gh, &repo()).await.unwrap();
+        assert_eq!((r.deps.len(), r.incomplete.len()), (1, 1));
+        finish();
+
+        let paths = ["a/package-lock.json".to_string(), "b/package-lock.json".to_string()];
+        let (gh, finish) = mock(vec![blobs(&paths, false), good.clone(), json_response("{not json", "")]);
+        let r = repo_deps(&gh, &repo()).await.unwrap();
+        assert_eq!(r.deps.len(), 1);
+        assert_eq!(r.incomplete, ["cannot parse b/package-lock.json"]);
+        finish();
+
+        let many: Vec<String> = (0..=MAX_LOCKFILES_PER_REPO).map(|i| format!("{i}/package-lock.json")).collect();
+        let mut responses = vec![blobs(&many, false)];
+        responses.extend(std::iter::repeat_n(good, MAX_LOCKFILES_PER_REPO));
+        let (gh, finish) = mock(responses);
+        assert_eq!(repo_deps(&gh, &repo()).await.unwrap().incomplete.len(), 1);
+        finish();
+    }
 }
