@@ -22,8 +22,8 @@ pub struct Upgrade<'a> {
 }
 
 /// npm's, Cargo's default public registries; Go allows no new module at all.
-const NPM_REGISTRY: &str = "https://registry.npmjs.org";
-const CRATES_IO: [&str; 2] = ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"];
+pub(crate) const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+pub(crate) const CRATES_IO: [&str; 2] = ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"];
 
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))

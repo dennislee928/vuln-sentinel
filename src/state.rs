@@ -28,6 +28,19 @@ pub struct IssueRef {
     /// The closing comment has not been posted yet.
     #[serde(default)]
     pub comment_due: bool,
+    /// Still open on GitHub, but the repository no longer lets it be closed.
+    #[serde(default)]
+    pub unclosable: bool,
+    /// How often it has been closed here; tells one closing comment from the next.
+    #[serde(default)]
+    pub closes: u32,
+}
+
+impl IssueRef {
+    /// Whether something is still to be done with it on GitHub.
+    pub fn awaited(&self) -> bool {
+        (self.open && !self.unclosable) || self.comment_due
+    }
 }
 
 fn yes() -> bool {
@@ -287,7 +300,16 @@ mod tests {
         let scanned: HashSet<String> = ["me/a".to_string()].into();
         s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-01", first);
         let mut t = s.findings.pop_first().unwrap().1;
-        t.issue = Some(IssueRef { repo: "me/a".into(), number: 7, url: String::new(), body_hash: 0, open: true, comment_due: false });
+        t.issue = Some(IssueRef {
+            repo: "me/a".into(),
+            number: 7,
+            url: String::new(),
+            body_hash: 0,
+            open: true,
+            comment_due: false,
+            unclosable: false,
+            closes: 0,
+        });
         t.finding.version = "1.0.0': {}".into();
         // As saved before keys held a version.
         s.findings.insert("me/a:Cargo.lock:crates.io:x:RUSTSEC-1".into(), t);
