@@ -433,6 +433,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_tracker_counts_one_advisory_on_two_versions_once() {
+        use crate::github::tests::{json_response, mock};
+        let mut state = State::default();
+        for (key, version) in [("a", "5.22.1"), ("b", "5.23.0")] {
+            let mut item = t("GHSA-1", "HIGH", Some("6.0.0"), Status::Open);
+            item.finding.version = version.into();
+            state.findings.insert(key.into(), item);
+        }
+        let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response(r#"{"number":1}"#, "")]);
+        let cfg = TicketCfg {
+            dry_run: false,
+            max_new: 5,
+            tracker_repo: Some("o/ops".into()),
+            tracker_branch: "main".into(),
+            report_dir: "r".into(),
+        };
+        sync_tracker(&gh, &mut state, &cfg).await.unwrap();
+        let requests = finish();
+        assert!(requests[2].contains("(1 vulns, HIGH)"), "{}", requests[2]);
+    }
+
+    #[tokio::test]
     async fn a_failed_issue_lookup_creates_nothing() {
         use crate::github::tests::mock;
         let forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();

@@ -26,6 +26,11 @@ pub fn app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<String> 
     Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
 }
 
+/// The key's DER bytes, whatever the PEM's line breaks look like.
+pub fn private_key_der(pem: &str) -> Result<Vec<u8>> {
+    Ok(pem_der(pem)?.1)
+}
+
 /// Accept the PKCS#1 key GitHub hands out and PKCS#8 (`openssl genpkey`).
 fn parse_key(pem: &str) -> Result<RsaKeyPair> {
     let (label, der) = pem_der(pem)?;

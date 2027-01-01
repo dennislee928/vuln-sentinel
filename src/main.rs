@@ -11,8 +11,10 @@ mod privacy;
 mod report;
 mod repos;
 mod scan;
+mod signed_state;
 mod state;
 mod ticket;
+mod verify;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -57,6 +59,17 @@ enum Cmd {
     /// Report which scan targets the GitHub App can see and remediate.
     /// Needs a PAT in --token plus the App id and private key.
     Coverage,
+    /// Sign --state-file for the one repository in --repos, as written by run
+    /// --run-id. Needs the App private key and no token.
+    StateSign {
+        #[arg(long)]
+        run_id: u64,
+    },
+    /// Fail unless --state-file was signed for --repos by run --run-id.
+    StateVerify {
+        #[arg(long)]
+        run_id: u64,
+    },
 }
 
 impl Cmd {
@@ -175,6 +188,16 @@ pub struct Opts {
     vulners_api_key: Option<String>,
     #[arg(long, env = "ATTACKERKB_API_KEY", hide_env_values = true, global = true)]
     attackerkb_api_key: Option<String>,
+}
+
+impl Opts {
+    fn private_key(&self) -> Result<String> {
+        match (&self.app_private_key, &self.app_private_key_file) {
+            (Some(k), _) => Ok(k.clone()),
+            (None, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display())),
+            (None, None) => anyhow::bail!("the App private key is needed: --app-private-key-file or VS_APP_PRIVATE_KEY"),
+        }
+    }
 }
 
 pub struct App {
@@ -446,11 +469,7 @@ impl App {
             anyhow::bail!("coverage compares the App against what a PAT sees; pass a PAT in --token and unset VS_AUTH_MODE=app");
         }
         let app_id = self.opts.app_id.clone().context("coverage needs --app-id (VS_APP_ID)")?;
-        let key = match (&self.opts.app_private_key, &self.opts.app_private_key_file) {
-            (Some(k), _) => k.clone(),
-            (None, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-            (None, None) => anyhow::bail!("coverage needs --app-private-key-file (VS_APP_PRIVATE_KEY_FILE) or VS_APP_PRIVATE_KEY"),
-        };
+        let key = self.opts.private_key()?;
         let jwt = app_auth::app_jwt(&app_id, &key, Utc::now().timestamp())?;
         let c = coverage::collect(&self.gh, &self.gh.with_token(jwt), &self.filter(), self.opts.concurrency).await?;
         let base = self.opts.report_dir.join(format!("coverage-{}", self.date));
@@ -520,6 +539,19 @@ pub fn output(key: &str, value: &str) {
     }
 }
 
+/// Run `state-sign` or `state-verify`, if that is the command.
+fn signed_state_command(cli: &Cli) -> Result<bool> {
+    let (Cmd::StateSign { run_id } | Cmd::StateVerify { run_id }) = cli.cmd else { return Ok(false) };
+    let [repo] = cli.opts.repos.as_slice() else { anyhow::bail!("--repos must name exactly one repository") };
+    let key = cli.opts.private_key()?;
+    if matches!(cli.cmd, Cmd::StateSign { .. }) {
+        signed_state::sign(&cli.opts.state_file, &key, repo, run_id, Utc::now().timestamp())?;
+    } else {
+        signed_state::verify(&cli.opts.state_file, &key, repo, run_id)?;
+    }
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -527,6 +559,9 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    if signed_state_command(&cli)? {
+        return Ok(());
+    }
     let token = cli
         .opts
         .token
@@ -564,6 +599,7 @@ async fn main() -> Result<()> {
         Cmd::Archive => app.archive().await?,
         Cmd::Run => app.run().await?,
         Cmd::Coverage => app.coverage().await?,
+        Cmd::StateSign { .. } | Cmd::StateVerify { .. } => unreachable!("handled before a token is needed"),
     }
     Ok(())
 }

@@ -149,4 +149,33 @@ mod tests {
         bundle(MAX_FILE as usize + 1).write(dir.path(), "o/big").unwrap();
         assert!(Bundle::read(dir.path(), "o/big").is_err());
     }
+
+    #[test]
+    fn the_number_of_files_is_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut many = bundle(1);
+        many.steps[0].files = (0..=MAX_FILES).map(|i| (format!("{i}/requirements.txt"), None)).collect();
+        many.write(dir.path(), "o/r").unwrap();
+        assert!(Bundle::read(dir.path(), "o/r").is_err());
+        many.steps[0].files.pop();
+        many.write(dir.path(), "o/r").unwrap();
+        assert!(Bundle::read(dir.path(), "o/r").is_ok());
+    }
+
+    #[test]
+    fn the_total_size_is_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        bundle(MAX_FILE as usize).write(dir.path(), "o/r").unwrap();
+        // One file named again and again: each read counts.
+        let index = dir.path().join("o__r/bundle.json");
+        let named = |times: usize| {
+            let files = vec![r#"["requirements.txt",1]"#; times].join(",");
+            format!(r#"{{"repo":"o/r","base_sha":"abc","steps":[{{"key":"k","line":"1","file":"requirements.txt","files":[{files}]}}]}}"#)
+        };
+        let fits = (MAX_TOTAL / MAX_FILE) as usize;
+        std::fs::write(&index, named(fits)).unwrap();
+        assert!(Bundle::read(dir.path(), "o/r").is_ok());
+        std::fs::write(&index, named(fits + 1)).unwrap();
+        assert!(Bundle::read(dir.path(), "o/r").is_err());
+    }
 }
