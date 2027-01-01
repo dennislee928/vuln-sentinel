@@ -176,7 +176,17 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                     continue;
                 }
                 if !cache.contains_key(&repo) {
-                    cache.insert(repo.clone(), existing_issues(gh, &repo).await.unwrap_or_default());
+                    match existing_issues(gh, &repo).await {
+                        Ok(found) => {
+                            cache.insert(repo.clone(), found);
+                        }
+                        // Unknown is not "none": creating now could duplicate.
+                        Err(e) => {
+                            tracing::warn!("cannot list issues; not creating any for this group: {e:#}");
+                            stats.deferred += 1;
+                            continue;
+                        }
+                    }
                 }
                 if let Some(i) = cache[&repo].get(&group) {
                     Some(IssueRef {
@@ -367,6 +377,19 @@ mod tests {
             fix_attempts: 0,
             note: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_issue_lookup_creates_nothing() {
+        use crate::github::tests::mock;
+        let forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
+        let mut state = State::default();
+        state.findings.insert("k".into(), t("GHSA-1", "HIGH", Some("2.0.0"), Status::Open));
+        let (gh, finish) = mock(vec![forbidden]);
+        let cfg = TicketCfg { dry_run: false, max_new: 5, tracker_repo: None, tracker_branch: "main".into(), report_dir: "r".into() };
+        let stats = sync(&gh, &mut state, &["me/a".to_string()].into(), &cfg).await.unwrap();
+        assert_eq!((stats.created, stats.deferred), (0, 1));
+        assert_eq!(finish().len(), 1);
     }
 
     #[test]

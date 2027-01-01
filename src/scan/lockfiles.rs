@@ -1,5 +1,6 @@
 //! Dependency extraction from lockfiles and pinned manifests.
 use crate::model::Dep;
+use anyhow::{bail, Result};
 use serde_json::Value;
 
 /// Returns the parser ecosystem for a path, if we understand that file.
@@ -25,19 +26,23 @@ pub fn kind(path: &str) -> Option<&'static str> {
     })
 }
 
-pub fn parse(path: &str, content: &str) -> Vec<Dep> {
-    let Some(k) = kind(path) else { return vec![] };
+/// Parse a dependency file. A file that cannot be parsed is an error, never an
+/// empty list: an empty list would close every finding recorded for it.
+pub fn parse(path: &str, content: &str) -> Result<Vec<Dep>> {
+    let Some(k) = kind(path) else { return Ok(vec![]) };
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    recognise(k, content)?;
     let raw: Vec<(&str, String, String)> = match k {
-        "cargo" => toml_packages(content, true).into_iter().map(|(n, v)| ("crates.io", n, v)).collect(),
-        "poetry" | "uv" => toml_packages(content, false).into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
-        "npm" => npm(content).into_iter().map(|(n, v)| ("npm", n, v)).collect(),
+        "cargo" => toml_packages(content, true)?.into_iter().map(|(n, v)| ("crates.io", n, v)).collect(),
+        "poetry" | "uv" => toml_packages(content, false)?.into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
+        "npm" => npm(content)?.into_iter().map(|(n, v)| ("npm", n, v)).collect(),
         "yarn" => yarn(content).into_iter().map(|(n, v)| ("npm", n, v)).collect(),
         "pnpm" => pnpm(content).into_iter().map(|(n, v)| ("npm", n, v)).collect(),
         "go" => gomod(content).into_iter().map(|(n, v)| ("Go", n, v)).collect(),
-        "pipfile" => pipfile(content).into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
+        "pipfile" => pipfile(content)?.into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
         "requirements" => requirements(content).into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
         "bundler" => gemfile(content).into_iter().map(|(n, v)| ("RubyGems", n, v)).collect(),
-        "composer" => composer(content).into_iter().map(|(n, v)| ("Packagist", n, v)).collect(),
+        "composer" => composer(content)?.into_iter().map(|(n, v)| ("Packagist", n, v)).collect(),
         "pub" => pubspec(content).into_iter().map(|(n, v)| ("Pub", n, v)).collect(),
         _ => vec![],
     };
@@ -48,12 +53,85 @@ pub fn parse(path: &str, content: &str) -> Vec<Dep> {
         .collect();
     deps.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     deps.dedup();
-    deps
+    Ok(deps)
 }
 
-fn toml_packages(content: &str, registry_only: bool) -> Vec<(String, String)> {
-    let Ok(v) = content.parse::<toml::Table>() else { return vec![] };
-    v.get("package")
+/// Refuse content that is not what the file name says: the line-based parsers
+/// would read it as zero packages. A valid file without packages passes.
+fn recognise(kind: &str, content: &str) -> Result<()> {
+    // UTF-16 arrives as NUL or replacement characters; a Git LFS pointer holds no packages.
+    if content.contains(['\0', '\u{fffd}']) || content.starts_with("version https://git-lfs.github.com/spec/") {
+        bail!("not a UTF-8 text lockfile");
+    }
+    let mut lines = content.lines().map(str::trim_end);
+    let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t', '#']);
+    let known = match kind {
+        "yarn" => lines.filter(|l| top(l)).all(|l| l.ends_with(':')),
+        "pnpm" => {
+            // Even a project without dependencies has more than the version line;
+            // a file holding only that may be truncated.
+            let sections =
+                ["importers:", "packages:", "snapshots:", "specifiers:", "dependencies:", "devDependencies:", "optionalDependencies:"];
+            let versioned = lines.clone().any(|l| l.starts_with("lockfileVersion:"));
+            if versioned && !lines.any(|l| sections.iter().any(|s| l.starts_with(s))) {
+                bail!("pnpm lockfile without any section: truncated, or no dependencies");
+            }
+            versioned
+        }
+        "go" => lines.any(|l| l.starts_with("module ") || l.starts_with("module\t")),
+        "bundler" => lines.any(|l| matches!(l, "GEM" | "GIT" | "PATH" | "PLUGIN SOURCE" | "PLATFORMS" | "DEPENDENCIES")),
+        "pub" => lines.any(|l| l.starts_with("packages:") || l.starts_with("sdks:")),
+        "requirements" => requirement_lines(content)?,
+        _ => true,
+    };
+    if !known {
+        bail!("not a recognised {kind} file");
+    }
+    Ok(())
+}
+
+/// Whether every line is an option, a URL, a path or starts like a requirement.
+fn requirement_lines(content: &str) -> Result<bool> {
+    let line =
+        regex::Regex::new(r"^(-|\.|/|\$\{|[a-z][a-z0-9+.-]*://|[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\]\s*)?($|[<>=!~;@(,\\#]|--))")?;
+    Ok(logical_lines(content).all(|(_, l)| line.is_match(l) || unpinned(l).is_some()))
+}
+
+/// Lines that start a requirement: not blank, a comment or a `\` continuation.
+fn logical_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut continued = false;
+    content.lines().map(str::trim).enumerate().filter_map(move |(i, l)| {
+        let skip = continued || l.is_empty() || l.starts_with('#');
+        continued = l.ends_with('\\');
+        (!skip).then_some((i + 1, l))
+    })
+}
+
+/// A line that names no package version: a path without a leading `./`, or a
+/// placeholder of a project template.
+fn unpinned(line: &str) -> Option<&'static str> {
+    if ["{{", "{%", "{#", "<%"].iter().any(|p| line.starts_with(p)) {
+        return Some("template placeholder");
+    }
+    let first = line.split_whitespace().next()?;
+    let drive = first.len() > 2 && first.as_bytes()[0].is_ascii_alphabetic() && matches!(&first[1..3], ":\\" | ":/");
+    let relative = first.split_once(['/', '\\']).is_some_and(|(dir, rest)| {
+        !dir.is_empty() && !rest.is_empty() && dir.chars().all(|c| c.is_ascii_alphanumeric() || "._~-".contains(c))
+    });
+    (drive || relative).then_some("local path")
+}
+
+/// The lines of a dependency file that are left out, and why.
+pub fn skipped(path: &str, content: &str) -> Vec<String> {
+    if kind(path) != Some("requirements") {
+        return vec![];
+    }
+    logical_lines(content.trim_start_matches('\u{feff}')).filter_map(|(n, l)| Some(format!("line {n} skipped: {}", unpinned(l)?))).collect()
+}
+
+fn toml_packages(content: &str, registry_only: bool) -> Result<Vec<(String, String)>> {
+    let v = content.parse::<toml::Table>()?;
+    Ok(v.get("package")
         .and_then(|p| p.as_array())
         .into_iter()
         .flatten()
@@ -63,11 +141,11 @@ fn toml_packages(content: &str, registry_only: bool) -> Vec<(String, String)> {
             !p.get("source").and_then(|s| s.as_table()).map(|t| t.contains_key("editable") || t.contains_key("virtual")).unwrap_or(false)
         })
         .filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p.get("version")?.as_str()?.to_string())))
-        .collect()
+        .collect())
 }
 
-fn npm(content: &str) -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<Value>(content) else { return vec![] };
+fn npm(content: &str) -> Result<Vec<(String, String)>> {
+    let v: Value = serde_json::from_str(content)?;
     let mut out = Vec::new();
     if let Some(pkgs) = v["packages"].as_object() {
         for (path, p) in pkgs {
@@ -91,7 +169,7 @@ fn npm(content: &str) -> Vec<(String, String)> {
         }
         walk(&v["dependencies"], &mut out);
     }
-    out
+    Ok(out)
 }
 
 /// Split `@scope/name@range` / `name@npm:x@range` into the package name.
@@ -135,7 +213,9 @@ fn pnpm(content: &str) -> Vec<(String, String)> {
         if !in_packages || !line.starts_with("  ") || line.starts_with("   ") {
             continue;
         }
-        let key = line.trim().trim_end_matches(':').trim_matches(|c| c == '\'' || c == '"');
+        let key = line.trim();
+        let key = key.strip_suffix("{}").unwrap_or(key).trim_end(); // snapshots: `'name@1.0.0': {}`
+        let key = key.trim_end_matches(':').trim_matches(|c| c == '\'' || c == '"');
         let key = key.split('(').next().unwrap_or(key); // peer suffixes: name@1.0.0(react@18)
         let key = key.strip_prefix('/').unwrap_or(key);
         // v6+: name@ver, v5: name/ver
@@ -152,37 +232,60 @@ fn pnpm(content: &str) -> Vec<(String, String)> {
     out
 }
 
-fn gomod(content: &str) -> Vec<(String, String)> {
+/// The lines of one go.mod directive, both `name x` and `name ( x )` forms.
+fn go_lines<'a>(content: &'a str, directive: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut in_block = false;
     for line in content.lines() {
         let l = line.split("//").next().unwrap_or("").trim();
-        if l.starts_with("require (") {
-            in_block = true;
-            continue;
-        }
-        if in_block && l == ")" {
-            in_block = false;
-            continue;
-        }
-        let spec = if in_block { Some(l) } else { l.strip_prefix("require ") };
-        if let Some(s) = spec {
-            let mut it = s.split_whitespace();
-            if let (Some(m), Some(v)) = (it.next(), it.next()) {
-                out.push((m.to_string(), v.trim_end_matches("+incompatible").to_string()));
+        if in_block {
+            if l == ")" {
+                in_block = false;
+            } else if !l.is_empty() {
+                out.push(l);
+            }
+        } else if let Some(rest) = l.strip_prefix(directive).filter(|r| r.starts_with([' ', '\t', '('])) {
+            match rest.trim() {
+                "(" => in_block = true,
+                spec => out.push(spec),
             }
         }
     }
     out
 }
 
-fn pipfile(content: &str) -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<Value>(content) else { return vec![] };
-    ["default", "develop"]
+/// The modules a build uses: requirements with `replace` directives applied. A
+/// module replaced by a local directory is not a published version.
+fn gomod(content: &str) -> Vec<(String, String)> {
+    let replaces: Vec<(Vec<&str>, Vec<&str>)> = go_lines(content, "replace")
+        .into_iter()
+        .filter_map(|l| l.split_once("=>"))
+        .map(|(a, b)| (a.split_whitespace().collect(), b.split_whitespace().collect()))
+        .collect();
+    go_lines(content, "require")
+        .into_iter()
+        .filter_map(|s| {
+            let mut it = s.split_whitespace();
+            let (m, v) = (it.next()?, it.next()?);
+            let matching = |versioned: bool| {
+                replaces.iter().find(|(old, _)| old.first() == Some(&m) && if versioned { old.get(1) == Some(&v) } else { old.len() == 1 })
+            };
+            let (m, v) = match matching(true).or_else(|| matching(false)) {
+                Some((_, new)) => (*new.first()?, *new.get(1)?),
+                None => (m, v),
+            };
+            Some((m.to_string(), v.trim_end_matches("+incompatible").to_string()))
+        })
+        .collect()
+}
+
+fn pipfile(content: &str) -> Result<Vec<(String, String)>> {
+    let v: Value = serde_json::from_str(content)?;
+    Ok(["default", "develop"]
         .iter()
         .flat_map(|s| v[*s].as_object().cloned().unwrap_or_default())
         .filter_map(|(n, d)| Some((n, d["version"].as_str()?.trim_start_matches("==").to_string())))
-        .collect()
+        .collect())
 }
 
 fn requirements(content: &str) -> Vec<(String, String)> {
@@ -192,7 +295,7 @@ fn requirements(content: &str) -> Vec<(String, String)> {
             let l = l.split('#').next()?.split(';').next()?.trim();
             let (name, ver) = l.split_once("==")?;
             let name = name.split('[').next()?.trim();
-            let ver = ver.split([',', ' ']).next()?.trim();
+            let ver = ver.trim_start().split([',', ' ']).next()?.trim();
             (!name.is_empty() && !name.starts_with('-')).then(|| (name.to_string(), ver.to_string()))
         })
         .collect()
@@ -221,14 +324,14 @@ fn gemfile(content: &str) -> Vec<(String, String)> {
     out
 }
 
-fn composer(content: &str) -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<Value>(content) else { return vec![] };
-    ["packages", "packages-dev"]
+fn composer(content: &str) -> Result<Vec<(String, String)>> {
+    let v: Value = serde_json::from_str(content)?;
+    Ok(["packages", "packages-dev"]
         .iter()
         .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
         .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str()?.trim_start_matches('v').to_string())))
         .filter(|(_, v)| !v.starts_with("dev-"))
-        .collect()
+        .collect())
 }
 
 fn pubspec(content: &str) -> Vec<(String, String)> {
@@ -260,7 +363,7 @@ mod tests {
     use super::*;
 
     fn names(path: &str, content: &str) -> Vec<String> {
-        parse(path, content).into_iter().map(|d| format!("{}@{}", d.name, d.version)).collect()
+        parse(path, content).unwrap().into_iter().map(|d| format!("{}@{}", d.name, d.version)).collect()
     }
 
     #[test]
@@ -305,8 +408,86 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn pnpm_versions() {
         let c = "lockfileVersion: '9.0'\n\npackages:\n\n  '@types/node@20.1.0':\n    resolution: {}\n\n  lodash@4.17.20:\n    resolution: {}\n\nsnapshots:\n\n  react-dom@18.2.0(react@18.2.0):\n    dependencies: {}\n";
         assert_eq!(names("pnpm-lock.yaml", c), vec!["@types/node@20.1.0", "lodash@4.17.20", "react-dom@18.2.0"]);
-        let v5 = "packages:\n  /lodash/4.17.20:\n    resolution: {}\n  /@scope/pkg/1.0.0_react@18:\n    dev: false\n";
+        let v5 = "lockfileVersion: 5.4\npackages:\n  /lodash/4.17.20:\n    resolution: {}\n  /@scope/pkg/1.0.0_react@18:\n    dev: false\n";
         assert_eq!(names("pnpm-lock.yaml", v5), vec!["@scope/pkg@1.0.0", "lodash@4.17.20"]);
+    }
+
+    #[test]
+    fn unparseable_files_are_errors() {
+        for path in ["Cargo.lock", "poetry.lock", "uv.lock", "package-lock.json", "Pipfile.lock", "composer.lock"] {
+            assert!(parse(path, "<<<<<<< HEAD {").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn unrecognised_line_based_files_are_errors() {
+        let lfs = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a\nsize 12345\n";
+        let utf16 = "\u{fffd}\u{fffd}f\0l\0a\0s\0k\0";
+        for path in ["yarn.lock", "pnpm-lock.yaml", "go.mod", "requirements.txt", "Gemfile.lock", "pubspec.lock"] {
+            for content in [lfs, utf16, "<html><body>rate limited</body></html>", "<<<<<<< HEAD\n"] {
+                assert!(parse(path, content).is_err(), "{path}: {content:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_good_header_does_not_excuse_unreadable_bytes() {
+        assert!(parse("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\0p\0a\0c\0k\0\n").is_err());
+        assert!(parse("go.mod", "module x\nrequire \u{fffd}\u{fffd}\n").is_err());
+    }
+
+    #[test]
+    fn a_pnpm_lockfile_of_only_its_header_is_an_error() {
+        for content in ["lockfileVersion: '9.0'\n", "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n"] {
+            assert!(parse("pnpm-lock.yaml", content).is_err(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn requirement_lines_that_name_no_version_are_skipped_not_fatal() {
+        let c =
+            "libs/local-pkg\ndownloads/x.tar.gz\nlibs\\pkg\nC:\\Program Files\\x.whl\n{{ cookiecutter.extra }}\n{% if x %}\nattrs==1.0.0\n";
+        assert_eq!(names("requirements.txt", c), vec!["attrs@1.0.0"]);
+        let why = skipped("requirements.txt", c);
+        assert_eq!(why.len(), 6, "{why:?}");
+        assert_eq!((why[0].as_str(), why[4].as_str()), ("line 1 skipped: local path", "line 5 skipped: template placeholder"));
+        for content in ["<html>\n</html>\n", "{\"message\": \"Not Found\"}\n", "rate limit exceeded\n"] {
+            assert!(parse("requirements.txt", content).is_err(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn empty_but_valid_files_are_not_errors() {
+        for (path, content) in [
+            ("requirements.txt", ""),
+            ("requirements.txt", "# none yet\n-r base.txt\n"),
+            ("requirements.txt", "\u{feff}requests>=2 \\\n    --hash=sha256:ab\ngit+https://example.com/x.git\n./pkg\nattrs\n"),
+            ("yarn.lock", ""),
+            ("yarn.lock", "# yarn lockfile v1\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n"),
+            ("go.mod", "module x\n\ngo 1.22\n"),
+            ("Gemfile.lock", "GEM\n  specs:\n\nPLATFORMS\n  ruby\n"),
+            ("pubspec.lock", "packages: {}\nsdks:\n  dart: any\n"),
+        ] {
+            assert_eq!(parse(path, content).unwrap(), vec![], "{path}: {content:?}");
+        }
+    }
+
+    #[test]
+    fn pnpm_snapshot_keys_with_empty_maps() {
+        let c = "lockfileVersion: '9.0'\nsnapshots:\n\n  '@xmldom/xmldom@0.9.10': {}\n\n  lodash@4.17.20: {}\n";
+        assert_eq!(names("pnpm-lock.yaml", c), vec!["@xmldom/xmldom@0.9.10", "lodash@4.17.20"]);
+    }
+
+    #[test]
+    fn go_mod_replacements() {
+        let c = "module x\n\nrequire (\n\tgolang.org/x/net v0.23.0\n\texample.com/a v1.0.0\n\texample.com/b v1.0.0\n\texample.com/c v1.0.0\n)\n\nreplace golang.org/x/net => golang.org/x/net v0.17.0\n\nreplace (\n\texample.com/a v1.0.0 => example.com/fork v1.1.0\n\texample.com/b => ../b\n\texample.com/c v0.9.0 => example.com/fork-c v2.0.0\n)\n";
+        assert_eq!(names("go.mod", c), vec!["example.com/c@v1.0.0", "example.com/fork@v1.1.0", "golang.org/x/net@v0.17.0"]);
+    }
+
+    #[test]
+    fn spaces_around_a_pin() {
+        assert_eq!(names("requirements.txt", "Django == 4.2.1 ; python_version>'3'\n"), vec!["Django@4.2.1"]);
     }
 
     #[test]

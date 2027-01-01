@@ -102,8 +102,36 @@ pub fn osv_severity(v: &Value) -> Option<String> {
     if v["id"].as_str().map(|i| i.starts_with("MAL-")).unwrap_or(false) {
         return Some("CRITICAL".into());
     }
-    // A numeric score is sometimes given directly instead of a vector.
-    v["severity"][0]["score"].as_str().and_then(|s| s.parse::<f64>().ok()).map(|s| severity_from_score(s).to_string())
+    // Otherwise a numeric score, or a CVSS 3 vector (RustSec, PyPA, Go).
+    let scores = || v["severity"].as_array().into_iter().flatten().filter_map(|s| s["score"].as_str());
+    scores().find_map(|s| s.parse::<f64>().ok()).or_else(|| scores().find_map(cvss3_score)).map(|s| severity_from_score(s).to_string())
+}
+
+/// CVSS 3.0/3.1 base score of a vector string. CVSS 4 is not scored.
+fn cvss3_score(vector: &str) -> Option<f64> {
+    let rest = vector.strip_prefix("CVSS:3.")?;
+    let m: std::collections::HashMap<&str, &str> = rest.split('/').skip(1).filter_map(|p| p.split_once(':')).collect();
+    let pick = |k: &str, table: &[(&str, f64)]| table.iter().find(|(v, _)| m.get(k) == Some(v)).map(|(_, n)| *n);
+    let changed = match *m.get("S")? {
+        "C" => true,
+        "U" => false,
+        _ => return None,
+    };
+    let av = pick("AV", &[("N", 0.85), ("A", 0.62), ("L", 0.55), ("P", 0.2)])?;
+    let ac = pick("AC", &[("L", 0.77), ("H", 0.44)])?;
+    let pr = pick("PR", &[("N", 0.85), ("L", if changed { 0.68 } else { 0.62 }), ("H", if changed { 0.5 } else { 0.27 })])?;
+    let ui = pick("UI", &[("N", 0.85), ("R", 0.62)])?;
+    let cia = [("H", 0.56), ("L", 0.22), ("N", 0.0)];
+    let iss = 1.0 - (1.0 - pick("C", &cia)?) * (1.0 - pick("I", &cia)?) * (1.0 - pick("A", &cia)?);
+    let impact = if changed { 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15) } else { 6.42 * iss };
+    if impact <= 0.0 {
+        return Some(0.0);
+    }
+    let sum = impact + 8.22 * av * ac * pr * ui;
+    let raw = (if changed { 1.08 * sum } else { sum }).min(10.0);
+    // The specification's round-up to one decimal.
+    let scaled = (raw * 100_000.0).round() as i64;
+    Some(if scaled % 10_000 == 0 { scaled as f64 / 100_000.0 } else { (scaled / 10_000 + 1) as f64 / 10.0 })
 }
 
 #[cfg(test)]
@@ -129,5 +157,25 @@ mod tests {
         assert!(a.aliases.contains("CVE-2026-0002"));
         assert_eq!(a.severity.as_deref(), Some("MEDIUM"));
         assert!(a.packages.iter().any(|p| p.ecosystem == "npm" && p.name == "lodash"));
+    }
+}
+
+#[cfg(test)]
+mod severity_tests {
+    use super::*;
+
+    #[test]
+    fn cvss3_vectors_give_a_severity() {
+        for (vector, score, severity) in [
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, "CRITICAL"),
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0, "CRITICAL"),
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", 7.5, "HIGH"),
+            ("CVSS:3.0/AV:N/AC:L/PR:L/UI:R/S:C/C:L/I:L/A:N", 5.4, "MEDIUM"),
+        ] {
+            assert_eq!(cvss3_score(vector), Some(score), "{vector}");
+            let record = serde_json::json!({"id": "RUSTSEC-1", "severity": [{"type": "CVSS_V3", "score": vector}]});
+            assert_eq!(osv_severity(&record).as_deref(), Some(severity), "{vector}");
+        }
+        assert_eq!(cvss3_score("CVSS:4.0/AV:N"), None);
     }
 }

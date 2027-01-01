@@ -270,8 +270,9 @@ pub fn bump_requirements(content: &str, name: &str, target: &str) -> String {
             if norm(pkg) != norm(name) {
                 return l.to_string();
             }
-            let tail_at = rhs.find([' ', ';', '#', ',']).unwrap_or(rhs.len());
-            format!("{lhs}=={target}{}", &rhs[tail_at..])
+            let lead = rhs.len() - rhs.trim_start().len();
+            let tail_at = rhs[lead..].find([' ', ';', '#', ',']).map_or(rhs.len(), |i| lead + i);
+            format!("{lhs}=={}{target}{}", &rhs[..lead], &rhs[tail_at..])
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -442,7 +443,8 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
 /// True if any of the vulnerable versions below the target remain in the lockfile.
 fn still_vulnerable(root: &Path, file: &str, g: &Group, old: &[String]) -> bool {
     let Ok(c) = std::fs::read_to_string(root.join(file)) else { return true };
-    lockfiles::parse(file, &c).iter().any(|d| {
+    let Ok(deps) = lockfiles::parse(file, &c) else { return true };
+    deps.iter().any(|d| {
         d.name.eq_ignore_ascii_case(&g.package)
             && old.iter().any(|o| o == &d.version)
             && cmp_versions(&d.version, &g.target) == Ordering::Less
@@ -564,9 +566,8 @@ fn repo_order(items: &[&Tracked]) -> Vec<String> {
 /// branch already has newer would downgrade it, and its dependents with it.
 fn below_target(root: &Path, file: &str, g: &Group) -> bool {
     let Ok(c) = std::fs::read_to_string(root.join(file)) else { return true };
-    lockfiles::parse(file, &c)
-        .iter()
-        .any(|d| d.name.eq_ignore_ascii_case(&g.package) && cmp_versions(&d.version, &g.target) == Ordering::Less)
+    let Ok(deps) = lockfiles::parse(file, &c) else { return true };
+    deps.iter().any(|d| d.name.eq_ignore_ascii_case(&g.package) && cmp_versions(&d.version, &g.target) == Ordering::Less)
 }
 
 pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, cfg: &FixCfg) -> Result<FixStats> {
@@ -1008,6 +1009,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_file_still_counts_as_vulnerable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("yarn.lock"), "version https://git-lfs.github.com/spec/v1\n").unwrap();
+        let g = Group {
+            key: "p".into(),
+            ecosystem: "npm".into(),
+            package: "p".into(),
+            target: "1.0.1".into(),
+            files: BTreeMap::new(),
+            vulns: 1,
+            severity: "HIGH",
+        };
+        assert!(still_vulnerable(dir.path(), "yarn.lock", &g, &["1.0.0".into()]));
+        assert!(below_target(dir.path(), "yarn.lock", &g));
+    }
+
+    #[test]
     fn below_target_catches_skips_and_downgrades() {
         let dir = tempfile::tempdir().unwrap();
         let g = |pkg: &str, target: &str| Group {
@@ -1370,6 +1388,7 @@ mod tests {
         let out = bump_requirements(c, "requests-toolbelt", "1.0.0");
         assert_eq!(out, "Django==4.2.1 ; python_version > '3'\nflask==2.0.0\nrequests_toolbelt==1.0.0  # pinned\n");
         assert!(bump_requirements(c, "django", "4.2.9").starts_with("Django==4.2.9 ;"));
+        assert_eq!(bump_requirements("Django == 4.2.1 # x\n", "django", "4.2.9"), "Django == 4.2.9 # x\n");
     }
 
     #[test]
