@@ -27,7 +27,7 @@ Copy [`examples/daily.yml`](examples/daily.yml) and [`examples/verify.yml`](exam
 - uses: dennislee928/vuln-sentinel@v1
   with:
     token: ${{ secrets.SENTINEL_TOKEN }}
-    mode: run          # run | collect | scan | ticket | fix | verify | archive
+    mode: run          # run | collect | scan | ticket | fix | fix-build | fix-push | verify | archive
     auto-merge: "false"
     merge-without-checks: "false"
 ```
@@ -98,9 +98,19 @@ Set `fix-reviewers` and `fix-assignees` (comma-separated GitHub logins) to reque
 - Automatic merging defaults to **off** in both the Action and CLI. Production remediation workflows should explicitly set `auto-merge: "false"` and `merge-without-checks: "false"`.
 - vuln-sentinel never uses GitHub's server-side auto-merge and never changes repository settings. Auto-merge already queued on a tracked fix PR is cancelled.
 - If you explicitly opt into `auto-merge: true`, `verify` merges a fix PR only after every login in `fix-reviewers` approved its current head commit and all checks pass. With no reviewer configured, nothing is merged. Repositories with no CI also need `merge-without-checks: true`.
-- Fixers run with a cleared environment, a temporary HOME, no git credential helper and a clone that holds no token; the token is used only to push from a second clone that no fixer has touched. Fixers still run code from the target repository as the same user (`cargo update` honours `.cargo/config.toml`, for example `build.rustc`; Bundler and Yarn run repository code too). Git gets no password program and only `https` and `file` remotes, and a repository's `.npmrc` cannot replace the git that npm runs. None of this is a sandbox: repository code can still read the files and keychains your user can read, so run `fix` on a disposable runner, not on a personal computer.
+- Fixers run with a cleared environment, a temporary HOME, no git credential helper and a clone that holds no token; the push is made from a second clone. In a single-job or local run (`fix`, `run`) that does not protect the token: code a fixer runs can leave a process behind that changes the second clone or reads the token. Use the two jobs below to keep them apart. Fixers still run code from the target repository as the same user (`cargo update` honours `.cargo/config.toml`, for example `build.rustc`; Bundler and Yarn run repository code too). Git gets no password program and only `https` and `file` remotes, and a repository's `.npmrc` cannot replace the git that npm runs. None of this is a sandbox: repository code can still read the files and keychains your user can read, so run `fix` on a disposable runner, not on a personal computer.
+- Yarn zero-install and offline-mirror repositories: only manifest and lock files are committed, so changed `.yarn/cache` or mirror archives are left behind and the PR's install fails. Update those by hand.
 - A dry run writes no file, issue, branch or pull request.
 - If a fix PR is closed without merging, its findings go back to *open* and are retried. After `max-fix-attempts` tries the package is left to a human.
+
+## Fixing and pushing in separate jobs
+
+Fixing runs code from the target repository. To keep it away from the write token, run the halves in two jobs on two runners:
+
+1. `mode: fix-build` with a token that can only read (`commit-results: "false"`). Pass it the state file from your scan job. It writes the changed manifest and lock files to `bundle-dir`; upload that as an artifact. Give this job no other secret, no App private key, `permissions: contents: read`, `persist-credentials: false` on checkout, and no Actions cache that another job restores.
+2. `mode: fix-push` with the write token, after downloading the artifact. It runs no repository code, and treats the bundle as untrusted: only manifest and lock file names, regular files, bounded size, no path outside the repository, the same base commit. It checks itself that each change removes the vulnerable version, and writes the commit messages and PR text from its own state.
+
+[`.github/workflows/fix-target.yml`](.github/workflows/fix-target.yml) is a complete example. A private target needs a read-only token limited to that repository for the first job; do not mint it there from the App key. The PR still contains what the fixers produced, so review it before merging.
 
 ## Lifecycle
 

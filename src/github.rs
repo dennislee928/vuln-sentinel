@@ -134,10 +134,11 @@ impl GitHub {
         Ok(Self::check(r, path).await?.json().await?)
     }
 
-    /// GET returning `None` on 404.
+    /// GET returning `None` for what does not exist: 404, a deleted issue (410),
+    /// or an empty repository (409).
     pub async fn get_opt<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
         let r = self.send(Method::GET, path, None, None).await?;
-        if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::CONFLICT {
+        if [StatusCode::NOT_FOUND, StatusCode::GONE, StatusCode::CONFLICT].contains(&r.status()) {
             return Ok(None);
         }
         Ok(Some(Self::check(r, path).await?.json().await?))

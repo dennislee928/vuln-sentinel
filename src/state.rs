@@ -1,6 +1,6 @@
 //! Durable tracking of findings across days, stored as JSON in the ops repo.
 use crate::feeds::FeedResult;
-use crate::model::Finding;
+use crate::model::{compat_line, Finding};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,9 @@ pub struct IssueRef {
     pub body_hash: u64,
     #[serde(default = "yes")]
     pub open: bool,
+    /// The closing comment has not been posted yet.
+    #[serde(default)]
+    pub comment_due: bool,
 }
 
 fn yes() -> bool {
@@ -87,8 +90,9 @@ pub struct Reconciled {
     pub reopened: usize,
 }
 
-fn major(version: &str) -> &str {
-    version.trim_start_matches('v').split('.').next().unwrap_or_default()
+/// Vulnerabilities among `items`: one advisory on two versions is one.
+pub fn distinct_vulns<'a>(items: impl IntoIterator<Item = &'a Tracked>) -> usize {
+    items.into_iter().map(|t| t.finding.vuln_id.as_str()).collect::<HashSet<_>>().len()
 }
 
 impl Tracked {
@@ -156,16 +160,18 @@ impl State {
         let mut r = Reconciled::default();
         let seen: HashSet<String> = findings.iter().map(Finding::key).collect();
         for f in findings {
-            // A version that moved within its major is the same finding: keep
-            // its dates, issue and PR under the new key.
+            // A version that moved within its line is the same finding: keep
+            // its dates, issue and PR under the new key. One that had been
+            // resolved and returns this way is a regression.
             if !self.findings.contains_key(&f.key()) {
                 let same = |t: &Tracked| {
                     let o = &t.finding;
                     (&o.repo, &o.file, &o.ecosystem, &o.package, &o.vuln_id) == (&f.repo, &f.file, &f.ecosystem, &f.package, &f.vuln_id)
-                        && major(&o.version) == major(&f.version)
-                        && t.status != Status::Resolved
+                        && compat_line(&o.ecosystem, &o.version) == compat_line(&f.ecosystem, &f.version)
                 };
-                let moved = self.findings.iter().find(|(k, t)| !seen.contains(*k) && same(t)).map(|(k, _)| k.clone());
+                // An unresolved entry first, otherwise the one resolved last.
+                let candidates = self.findings.iter().filter(|(k, t)| !seen.contains(*k) && same(t));
+                let moved = candidates.max_by_key(|(_, t)| (t.status != Status::Resolved, t.resolved_at)).map(|(k, _)| k.clone());
                 if let Some(t) = moved.and_then(|k| self.findings.remove(&k)) {
                     self.findings.insert(f.key(), t);
                 }
@@ -276,7 +282,7 @@ mod tests {
         let scanned: HashSet<String> = ["me/a".to_string()].into();
         s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-01", first);
         let mut t = s.findings.pop_first().unwrap().1;
-        t.issue = Some(IssueRef { repo: "me/a".into(), number: 7, url: String::new(), body_hash: 0, open: true });
+        t.issue = Some(IssueRef { repo: "me/a".into(), number: 7, url: String::new(), body_hash: 0, open: true, comment_due: false });
         t.finding.version = "1.0.0': {}".into();
         // As saved before keys held a version.
         s.findings.insert("me/a:Cargo.lock:crates.io:x:RUSTSEC-1".into(), t);
@@ -305,6 +311,32 @@ mod tests {
         let r = s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-28", now);
         assert_eq!(r, Reconciled::default());
         assert_eq!(s.findings.values().map(|t| t.finding.version.as_str()).collect::<Vec<_>>(), ["1.0.0"]);
+    }
+
+    #[test]
+    fn a_finding_that_returns_at_another_patch_is_a_regression() {
+        let mut s = State::default();
+        let now = Utc::now();
+        let scanned: HashSet<String> = ["me/a".to_string()].into();
+        let at = |version: &str| Finding { version: version.into(), ..f("me/a", "x") };
+        s.reconcile(&[at("1.0.0")], &scanned, "2026-10-01", now);
+        s.reconcile(&[], &scanned, "2026-10-02", now);
+        let r = s.reconcile(&[at("1.0.1")], &scanned, "2026-10-03", now);
+        assert_eq!((r.new, r.reopened, s.findings.len()), (0, 1, 1));
+        assert_eq!(s.findings.values().next().unwrap().note.as_deref(), Some("regressed on 2026-10-03"));
+    }
+
+    #[test]
+    fn a_new_minor_before_1_0_is_another_finding_where_fixes_treat_it_so() {
+        for (ecosystem, findings) in [("npm", 2), ("crates.io", 2), ("PyPI", 1)] {
+            let mut s = State::default();
+            let now = Utc::now();
+            let scanned: HashSet<String> = ["me/a".to_string()].into();
+            let at = |version: &str| Finding { version: version.into(), ecosystem: ecosystem.into(), ..f("me/a", "x") };
+            s.reconcile(&[at("0.1.0")], &scanned, "2026-10-01", now);
+            s.reconcile(&[at("0.2.0")], &scanned, "2026-10-02", now);
+            assert_eq!(s.findings.len(), findings, "{ecosystem}");
+        }
     }
 
     #[test]

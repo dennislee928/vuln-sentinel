@@ -37,27 +37,37 @@ pub async fn list(gh: &GitHub, f: &RepoFilter) -> Result<Vec<Repo>> {
 pub(crate) async fn list_with_mode(gh: &GitHub, f: &RepoFilter, mode: &str) -> Result<Vec<Repo>> {
     let (path, pick) = repository_endpoint(mode)?;
     let raw = gh.paginate_all(path, pick, 100).await?;
-    let mut repos: Vec<Repo> = raw
-        .iter()
-        .filter_map(|r| {
-            Some(Repo {
-                full_name: r["full_name"].as_str()?.to_string(),
-                default_branch: r["default_branch"].as_str().unwrap_or("main").to_string(),
-                archived: r["archived"].as_bool().unwrap_or(false),
-                fork: r["fork"].as_bool().unwrap_or(false),
-                private: !is_public(r),
-                has_issues: r["has_issues"].as_bool().unwrap_or(true),
-                can_push: if mode == "app" { None } else { r["permissions"]["push"].as_bool() },
-            })
-        })
-        .filter(|r| keep(r, f))
-        .collect();
+    let mut repos: Vec<Repo> = raw.iter().filter_map(|r| parse(r, mode)).filter(|r| keep(r, f)).collect();
     repos.sort_by_key(|r| r.full_name.to_lowercase());
     repos.dedup_by(|a, b| a.full_name == b.full_name);
     if let Some(n) = f.limit {
         repos.truncate(n);
     }
     Ok(repos)
+}
+
+fn parse(r: &serde_json::Value, mode: &str) -> Option<Repo> {
+    Some(Repo {
+        full_name: r["full_name"].as_str()?.to_string(),
+        default_branch: r["default_branch"].as_str().unwrap_or("main").to_string(),
+        archived: r["archived"].as_bool().unwrap_or(false),
+        fork: r["fork"].as_bool().unwrap_or(false),
+        private: !is_public(r),
+        has_issues: r["has_issues"].as_bool().unwrap_or(true),
+        can_push: if mode == "app" { None } else { r["permissions"]["push"].as_bool() },
+    })
+}
+
+/// The named repositories the filter keeps, looked up one by one: the fix job's
+/// read-only token cannot list what an installation or a user can reach.
+pub async fn named(gh: &GitHub, names: &[String], f: &RepoFilter) -> Result<Vec<Repo>> {
+    let mut out = Vec::new();
+    for name in names {
+        let raw: serde_json::Value = gh.get(&format!("/repos/{name}")).await?;
+        // "app": the token's own permissions say nothing about the push job's.
+        out.extend(parse(&raw, "app").filter(|r| keep(r, f)));
+    }
+    Ok(out)
 }
 
 fn repository_endpoint(mode: &str) -> Result<(&'static str, Option<&'static str>)> {

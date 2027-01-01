@@ -42,9 +42,7 @@ jobs:
         with: { node-version: '22' }
       - uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ inputs.phase != 'scan' }}
+      # No Actions cache here: the Fix Bot's build job runs repository code and could have written it.
       - run: cargo build --release --locked
       - name: Read stage targets
         id: targets

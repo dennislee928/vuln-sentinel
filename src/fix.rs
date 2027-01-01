@@ -2,12 +2,14 @@
 //! native tooling and open one rolling PR per repository. It merges only when
 //! asked to, after the required reviewers approved the current head and CI is
 //! green. It never changes repository settings.
+use crate::bundle::{Bundle, Step};
 use crate::github::GitHub;
 use crate::identity::BOT_LOGIN;
+use crate::model::compat_line;
 use crate::model::{cmp_versions, Finding};
 use crate::repos::Repo;
 use crate::scan::lockfiles;
-use crate::state::{PrRef, State, Status, Tracked};
+use crate::state::{distinct_vulns, PrRef, State, Status, Tracked};
 use crate::ticket::{target_version, top_severity};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -80,17 +82,6 @@ fn commit_identity(app: bool) -> (&'static str, &'static str) {
 }
 
 const MAJOR_NOTE: &str = "Needs a major upgrade";
-
-/// Versions in the same line are meant to be compatible: the major version, and
-/// for npm and crates.io before 1.0 the minor version too.
-fn compat_line(ecosystem: &str, version: &str) -> String {
-    let mut parts = version.trim().trim_start_matches(['v', 'V', '=']).split(['.', '-', '+']);
-    let major = parts.next().unwrap_or_default();
-    match parts.next() {
-        Some(minor) if major == "0" && matches!(ecosystem, "npm" | "crates.io") => format!("0.{minor}"),
-        _ => major.to_string(),
-    }
-}
 
 fn needs_major(f: &Finding) -> bool {
     f.fixed.as_ref().is_some_and(|fixed| compat_line(&f.ecosystem, fixed) != compat_line(&f.ecosystem, &f.version))
@@ -354,7 +345,7 @@ pub fn bump_requirements(content: &str, name: &str, old: &[String], target: &str
                 return l.to_string();
             }
             let lead = rhs.len() - rhs.trim_start().len();
-            let tail_at = rhs[lead..].find([' ', ';', '#', ',']).map_or(rhs.len(), |i| lead + i);
+            let tail_at = rhs[lead..].find([' ', '\t', ';', '#', ',']).map_or(rhs.len(), |i| lead + i);
             let pinned = &rhs[lead..tail_at];
             if !old.iter().any(|o| o == pinned) || cmp_versions(pinned, target) != Ordering::Less {
                 return l.to_string();
@@ -368,13 +359,6 @@ pub fn bump_requirements(content: &str, name: &str, old: &[String], target: &str
 
 /// `--ignore-pnpmfile` keeps the repository's `.pnpmfile.cjs` from running.
 const PNPM_INSTALL: [&str; 4] = ["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"];
-
-/// A commit made in the fixers' clone, as data: its message and the manifest and
-/// lock files it changed (`None` = deleted).
-struct Carried {
-    message: String,
-    files: Vec<(String, Option<Vec<u8>>)>,
-}
 
 fn is_manifest(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -409,8 +393,8 @@ fn plain_path(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Read the manifest changes of the last commit in the fixers' clone.
-async fn carry(dir: &Path, message: String) -> Result<Carried> {
+/// The manifest changes of the last commit in the fixers' clone.
+async fn carry(dir: &Path) -> Result<Vec<(String, Option<Vec<u8>>)>> {
     let names = sh(dir, "git", &["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", "HEAD~1", "HEAD"]).await?;
     let mut files = Vec::new();
     for path in names.split('\0').filter(|p| !p.is_empty()) {
@@ -422,24 +406,38 @@ async fn carry(dir: &Path, message: String) -> Result<Carried> {
         let content = if full.exists() { Some(std::fs::read(full)?) } else { None };
         files.push((path.to_string(), content));
     }
-    Ok(Carried { message, files })
+    Ok(files)
 }
 
-/// Recreate the commits in a clone no fixer has touched.
-async fn replay(clean: &Path, commits: &[Carried]) -> Result<()> {
-    for c in commits {
-        for (path, content) in &c.files {
-            let full = plain_path(clean, path)?;
-            match content {
-                Some(bytes) => {
-                    std::fs::create_dir_all(full.parent().context("file without a directory")?)?;
-                    std::fs::write(full, bytes)?;
-                }
-                None => std::fs::remove_file(full)?,
-            }
-            sh(clean, "git", &["add", "-A", "--", path]).await?;
+/// Why the files of one upgrade may not be edited: a link would lead a fixer
+/// to another file than the one named.
+fn linked_manifest(root: &Path, file: &str) -> Option<String> {
+    if let Err(e) = plain_path(root, file) {
+        return Some(e.to_string());
+    }
+    let dir = root.join(file);
+    std::fs::read_dir(dir.parent()?).ok()?.flatten().find_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        (is_manifest(&name) && e.file_type().is_ok_and(|t| t.is_symlink())).then(|| format!("{name} is a symbolic link"))
+    })
+}
+
+/// Write one upgrade into a clone no fixer has touched. Only manifest and lock
+/// files inside the repository are accepted, whatever the bundle says.
+async fn apply_step(clean: &Path, step: &Step) -> Result<()> {
+    for (path, content) in &step.files {
+        if !is_manifest(path) || path.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
+            bail!("the fix job handed over {path:?}, which is not a manifest or lock file");
         }
-        sh(clean, "git", &["commit", "-q", "--allow-empty", "-m", &c.message]).await?;
+        let full = plain_path(clean, path)?;
+        match content {
+            Some(bytes) => {
+                std::fs::create_dir_all(full.parent().context("file without a directory")?)?;
+                std::fs::write(full, bytes)?;
+            }
+            None => std::fs::remove_file(full)?,
+        }
+        sh(clean, "git", &["add", "-A", "--", path]).await?;
     }
     Ok(())
 }
@@ -607,7 +605,7 @@ fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>,
                 package: v[0].finding.package.clone(),
                 target,
                 files,
-                vulns: v.len(),
+                vulns: distinct_vulns(v.iter().copied()),
                 severity: top_severity(&v),
             });
         }
@@ -747,7 +745,24 @@ fn below_target(root: &Path, file: &str, g: &Group) -> bool {
     })
 }
 
+#[cfg(test)]
 pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, cfg: &FixCfg) -> Result<FixStats> {
+    run_stage(gh, state, repos, cfg, Stage::Both).await
+}
+
+/// Which half of fixing this process does. Splitting them keeps the write token
+/// away from the machine that runs repository code.
+#[derive(Clone, Copy)]
+pub enum Stage<'a> {
+    /// Run the fixers and push in one process.
+    Both,
+    /// Run the fixers and write bundles; nothing is written to GitHub.
+    Build(&'a Path),
+    /// Push what a `Build` stage wrote; no repository code runs.
+    Push(&'a Path),
+}
+
+pub async fn run_stage(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, cfg: &FixCfg, stage: Stage<'_>) -> Result<FixStats> {
     let mut stats = FixStats::default();
     if cfg.bot_authored_only && !cfg.dry_run && cfg.reviewers.is_empty() {
         bail!("--fix-reviewers is required: the App must not open a pull request that nobody is asked to review");
@@ -805,7 +820,15 @@ pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, 
             }
             continue;
         }
-        match fix_repo(gh, state, repo, groups, cfg, &mut stats).await {
+        let done = match stage {
+            Stage::Both => fix_repo(gh, state, repo, groups, cfg, &mut stats, None).await,
+            Stage::Push(dir) => fix_repo(gh, state, repo, groups, cfg, &mut stats, Some(dir)).await,
+            Stage::Build(dir) => match build(gh, repo, &groups, cfg).await {
+                Ok(bundle) => bundle.write(dir, name),
+                Err(e) => Err(e),
+            },
+        };
+        match done {
             Ok(()) => {}
             Err(e) => {
                 tracing::error!("fix {name}: {e:#}");
@@ -829,14 +852,18 @@ async fn require_approval_rule(gh: &GitHub, repo: &str, base: &str) -> Result<()
     Ok(())
 }
 
-async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group>, cfg: &FixCfg, stats: &mut FixStats) -> Result<()> {
+async fn fix_repo(
+    gh: &GitHub,
+    state: &mut State,
+    repo: &Repo,
+    groups: Vec<Group>,
+    cfg: &FixCfg,
+    stats: &mut FixStats,
+    handed_over: Option<&Path>,
+) -> Result<()> {
     let name = &repo.full_name;
-    let dir = cfg.workdir.join(name.replace('/', "__"));
-    let clean = cfg.workdir.join(format!("{}__push", name.replace('/', "__")));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&clean);
-    let _ = std::fs::remove_dir_all(fixer_home());
-    std::fs::create_dir_all(&cfg.workdir)?;
+    // Read first: without the fix job's output nothing on GitHub is touched.
+    let handed_over = handed_over.map(|dir| Bundle::read(dir, name)).transpose()?;
     let owner = name.split('/').next().unwrap_or_default();
     let open_prs: Vec<Value> =
         gh.get(&format!("/repos/{name}/pulls?head={owner}:{}&state=open", crate::github::encode_ref(&cfg.branch))).await?;
@@ -863,31 +890,45 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     if let Some(pr) = &existing {
         disable_auto_merge(gh, pr).await?;
     }
-    // Always rebuild the fix branch from the default branch and re-apply every fix, so
-    // the App is the branch's only pusher: an approval from the owner counts only when
+    let bundle = match handed_over {
+        Some(bundle) => bundle,
+        None => build(gh, repo, &groups, cfg).await?,
+    };
+    publish(gh, state, repo, groups, bundle, existing, cfg, stats).await
+}
+
+/// Clone the default branch and run the fixers on it. This runs repository code,
+/// and needs no more than read access.
+async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg) -> Result<Bundle> {
+    let name = &repo.full_name;
+    let dir = cfg.workdir.join(name.replace('/', "__"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(fixer_home());
+    std::fs::create_dir_all(&cfg.workdir)?;
+    // Always rebuild from the default branch and re-apply every fix, so the App is
+    // the fix branch's only pusher: an approval from the owner counts only when
     // someone else pushed last, and old branches carry commits pushed with a personal token.
-    let base = repo.default_branch.as_str();
     let url = gh.git_url(name);
     let auth = git_auth(gh.token());
-    sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()], &auth).await?;
+    let clone = ["clone", "--quiet", "--depth", "1", "--branch", &repo.default_branch, &url, &dir.display().to_string()];
+    sh_env(&cfg.workdir, "git", &clone, &auth).await?;
     let (author, email) = commit_identity(cfg.bot_authored_only);
     sh(&dir, "git", &["config", "user.name", author]).await?;
     sh(&dir, "git", &["config", "user.email", email]).await?;
-    sh(&dir, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
-    let base_sha = sh(&dir, "git", &["rev-parse", "HEAD"]).await?;
-    let mut commits: Vec<Carried> = Vec::new();
-
-    // (group key, line, lockfile) triples that were fixed and committed.
-    let mut fixed: Vec<(String, String, String)> = Vec::new();
-    for g in &groups {
-        let mut tried = false;
+    let mut bundle = Bundle { base_sha: sh(&dir, "git", &["rev-parse", "HEAD"]).await?.trim().to_string(), ..Default::default() };
+    for g in groups {
         for (file, old) in &g.files {
             if !below_target(&dir, file, g) {
-                // Already at or above the target on this branch: bumping would downgrade.
+                // Already at or above the target: bumping would downgrade.
                 tracing::info!("{name}: {} already >= {} in {file}; skipping", g.package, g.target);
                 continue;
             }
-            tried = true;
+            let id = (g.key.clone(), g.line.clone(), file.clone());
+            if let Some(why) = linked_manifest(&dir, file) {
+                tracing::warn!("{name}: {file} skipped: {why}");
+                bundle.why.insert(id, why);
+                continue;
+            }
             let before = lines_in(&dir, file, g);
             let mut res = apply(&dir, file, g, old).await;
             if res.is_ok() && !same_lines(&before, &lines_in(&dir, file, g)) {
@@ -896,21 +937,100 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             let ok = !still_vulnerable(&dir, file, g, old);
             let changed = !sh(&dir, "git", &["status", "--porcelain"]).await?.trim().is_empty();
             // The branch is rebuilt from the default branch, so we never continue a PR's branch.
-            let action = outcome(res.is_ok(), ok, changed, false);
-            if action == Outcome::Commit {
+            let mut why = None;
+            if outcome(res.is_ok(), ok, changed, false) == Outcome::Commit {
                 sh(&dir, "git", &["add", "-A"]).await?;
-                let msg =
-                    format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity);
-                sh(&dir, "git", &["commit", "-q", "-m", &msg]).await?;
-                commits.push(carry(&dir, msg).await?);
-                fixed.push((g.key.clone(), g.line.clone(), file.clone()));
+                sh(&dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
+                match carry(&dir).await {
+                    Ok(files) => bundle.steps.push(Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files }),
+                    Err(e) => {
+                        why = Some(format!("{e:#}"));
+                        sh(&dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
+                    }
+                }
             } else {
-                sh(&dir, "git", &["reset", "-q", "--hard"]).await?;
-                sh(&dir, "git", &["clean", "-qfd"]).await?;
-                let why = match res {
+                why = Some(match res {
                     Err(e) => format!("{e:#}"),
                     Ok(()) => "the upgrade did not remove the vulnerable version (version constraint conflict)".into(),
-                };
+                });
+                sh(&dir, "git", &["reset", "-q", "--hard"]).await?;
+                sh(&dir, "git", &["clean", "-qfd"]).await?;
+            }
+            if let Some(why) = why {
+                bundle.why.insert(id, why);
+            }
+        }
+    }
+    #[cfg(test)]
+    if let Some(act) = AFTER_FIXERS.get() {
+        act(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(bundle)
+}
+
+fn commit_message(g: &Group, file: &str) -> String {
+    format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity)
+}
+
+/// Commit the bundle's upgrades on a clone no fixer has touched, checking each
+/// one again, then push and open or update the PR. No repository code runs here.
+#[allow(clippy::too_many_arguments)]
+async fn publish(
+    gh: &GitHub,
+    state: &mut State,
+    repo: &Repo,
+    groups: Vec<Group>,
+    bundle: Bundle,
+    existing: Option<Value>,
+    cfg: &FixCfg,
+    stats: &mut FixStats,
+) -> Result<()> {
+    let name = &repo.full_name;
+    let clean = cfg.workdir.join(format!("{}__push", name.replace('/', "__")));
+    let _ = std::fs::remove_dir_all(&clean);
+    let _ = std::fs::remove_dir_all(fixer_home());
+    std::fs::create_dir_all(&cfg.workdir)?;
+    let base = repo.default_branch.as_str();
+    let url = gh.git_url(name);
+    let auth = git_auth(gh.token());
+    let target = clean.display().to_string();
+    sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &target], &auth).await?;
+    if sh(&clean, "git", &["rev-parse", "HEAD"]).await?.trim() != bundle.base_sha {
+        bail!("{base} moved during the run; trying again next time");
+    }
+    let (author, email) = commit_identity(cfg.bot_authored_only);
+    sh(&clean, "git", &["config", "user.name", author]).await?;
+    sh(&clean, "git", &["config", "user.email", email]).await?;
+    sh(&clean, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
+
+    // (group key, line, lockfile) triples that were fixed and committed.
+    let mut fixed: Vec<(String, String, String)> = Vec::new();
+    for g in &groups {
+        let mut tried = false;
+        for (file, old) in &g.files {
+            if !below_target(&clean, file, g) {
+                continue;
+            }
+            tried = true;
+            let id = (g.key.clone(), g.line.clone(), file.clone());
+            let mut done = false;
+            if let Some(step) = bundle.steps.iter().find(|s| (&s.key, &s.line, &s.file) == (&g.key, &g.line, file)) {
+                let before = lines_in(&clean, file, g);
+                apply_step(&clean, step).await?;
+                let ok = !still_vulnerable(&clean, file, g, old) && same_lines(&before, &lines_in(&clean, file, g));
+                let changed = !sh(&clean, "git", &["status", "--porcelain"]).await?.trim().is_empty();
+                if outcome(true, ok, changed, false) == Outcome::Commit {
+                    sh(&clean, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
+                    fixed.push(id.clone());
+                    done = true;
+                } else {
+                    sh(&clean, "git", &["reset", "-q", "--hard"]).await?;
+                    sh(&clean, "git", &["clean", "-qfd"]).await?;
+                }
+            }
+            if !done {
+                let why = bundle.why.get(&id).cloned().unwrap_or_else(|| "see the log of the fix job".into());
                 let note = format!("Automatic upgrade to {} failed in `{file}`: {}", g.target, why.chars().take(400).collect::<String>());
                 for t in state.group_mut(&g.key) {
                     if t.status == Status::Open && &t.finding.file == file && in_line(&t.finding, &g.line) {
@@ -937,14 +1057,13 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     // have undone an earlier one: never claim a package fixed that fell back below target.
     fixed.retain(|(key, line, file)| {
         let g = groups.iter().find(|g| &g.key == key && &g.line == line).expect("group of a fixed key");
-        let ok = !below_target(&dir, file, g);
+        let ok = !below_target(&clean, file, g);
         if !ok {
             tracing::warn!("{name}: {} fell below {} in {file} after later bumps; not claiming it fixed", g.package, g.target);
         }
         ok
     });
     if fixed.is_empty() {
-        let _ = std::fs::remove_dir_all(&dir);
         if let Some(pr) = &existing {
             // Nothing left to put on a rebuilt branch: the old PR is stale (and may have been
             // pushed with a personal token), so close it instead of leaving it unmergeable.
@@ -963,20 +1082,6 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         }
         return Ok(());
     }
-    #[cfg(test)]
-    if let Some(act) = AFTER_FIXERS.get() {
-        act(&dir);
-    }
-    // The token is used only in a clone whose settings no fixer could change.
-    let target = clean.display().to_string();
-    sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &target], &auth).await?;
-    if sh(&clean, "git", &["rev-parse", "HEAD"]).await? != base_sha {
-        bail!("{base} moved during the run; trying again next time");
-    }
-    sh(&clean, "git", &["config", "user.name", author]).await?;
-    sh(&clean, "git", &["config", "user.email", email]).await?;
-    sh(&clean, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
-    replay(&clean, &commits).await?;
     let mut head = sh(&clean, "git", &["rev-parse", "HEAD"]).await?.trim().to_string();
     if existing.is_some() && same_as_remote_app_push(&clean, &url, &cfg.branch, &auth).await {
         // Unchanged and last pushed by the App: pushing again would only dismiss approvals.
@@ -986,7 +1091,6 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         let refspec = format!("refs/heads/{0}:refs/heads/{0}", cfg.branch);
         sh_env(&clean, "git", &["push", "--quiet", "--force", &url, &refspec], &auth).await?;
     }
-    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&clean);
 
     let pr: Value = match existing {
@@ -1036,6 +1140,7 @@ type Row = (String, String, String, usize, Option<u64>);
 /// PR title/body listing everything the PR currently fixes.
 fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool) -> (String, String) {
     let mut rows: BTreeMap<(String, String), Row> = BTreeMap::new();
+    let mut counted = BTreeSet::new();
     for t in state.findings.values() {
         if t.finding.repo != repo || t.status != Status::FixProposed || t.pr.as_ref().map(|p| p.number) != Some(number) {
             continue;
@@ -1053,7 +1158,9 @@ fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool) -> (String,
                 e.2 = fx.clone();
             }
         }
-        e.3 += 1;
+        if counted.insert((t.group(), compat_line(&f.ecosystem, &f.version), f.vuln_id.clone())) {
+            e.3 += 1;
+        }
     }
     let mut body = String::from(
         "Automated security upgrades from **vuln-sentinel**.\n\n| Package | Ecosystem | Upgrade to | Vulns fixed |\n|---|---|---|---|\n",
@@ -1129,6 +1236,10 @@ pub async fn advance_prs(gh: &GitHub, state: &mut State, cfg: &FixCfg) -> Result
                     t.note = Some(format!("Fix PR #{number} was closed without merging."));
                 }
             }
+            continue;
+        }
+        // What a person opened is theirs to queue and to merge.
+        if cfg.bot_authored_only && pr["user"]["type"] != "Bot" {
             continue;
         }
         if !cfg.dry_run && pr["state"] == "open" {
@@ -1382,8 +1493,14 @@ mod tests {
             assert!(request.contains("dennislee928"));
         }
 
-        state.findings.get_mut("test").unwrap().issue =
-            Some(crate::state::IssueRef { repo: "org/repo".into(), number: 10, url: String::new(), body_hash: 0, open: true });
+        state.findings.get_mut("test").unwrap().issue = Some(crate::state::IssueRef {
+            repo: "org/repo".into(),
+            number: 10,
+            url: String::new(),
+            body_hash: 0,
+            open: true,
+            comment_due: false,
+        });
         let (_, body) = pr_text(&state, "org/repo", 1, false);
         assert!(body.contains("Related issue: #10"));
         assert!(!body.contains("Closes #10"));
@@ -1543,6 +1660,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_auto_merge_on_a_persons_pr_is_left_alone() {
+        let mut t = tracked("o/r", Status::FixProposed, 1);
+        t.pr = Some(PrRef { number: 1, url: String::new(), auto_merge: true, review_asked: None });
+        let mut state = State::default();
+        state.findings.insert("k".into(), t);
+        let pr = r#"{"state":"open","merged":false,"node_id":"PR_1","auto_merge":{},"user":{"type":"User"}}"#;
+        let (gh, finish) = mock(vec![json_response(pr, "")]);
+        let cfg = FixCfg { bot_authored_only: true, ..cfg(true, &["owner"]) };
+        advance_prs(&gh, &mut state, &cfg).await.unwrap();
+        assert_eq!(finish().len(), 1);
+        assert!(state.findings["k"].pr.as_ref().unwrap().auto_merge);
+    }
+
+    #[test]
+    fn a_tab_ends_a_pin() {
+        assert_eq!(bump_requirements("a==1.0\t# why\n", "a", &["1.0".into()], "1.5"), "a==1.5\t# why\n");
+    }
+
+    #[tokio::test]
     async fn dry_runs_neither_fix_nor_merge() {
         let mut open = tracked("o/r", Status::Open, 0);
         open.finding.package = "q".into();
@@ -1649,9 +1785,155 @@ mod tests {
         assert!(plain_path(dir.path(), "linked/package.json").is_err());
     }
 
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = test_git().current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A bare remote whose main holds `files`, and the clone that seeded it.
+    fn seeded(root: &Path, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let (remote, seed) = (root.join("o/r.git"), root.join("seed"));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&remote, &["init", "-q", "--bare"]);
+        git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&seed, &["init", "-q"]);
+        git(&seed, &["checkout", "-q", "-b", "main"]);
+        for (path, content) in files {
+            std::fs::create_dir_all(seed.join(path).parent().unwrap()).unwrap();
+            match content.strip_prefix("-> ") {
+                Some(target) => std::os::unix::fs::symlink(target, seed.join(path)).unwrap(),
+                None => std::fs::write(seed.join(path), content).unwrap(),
+            }
+        }
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed"]);
+        git(&seed, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        (remote, seed)
+    }
+
+    fn one_repo() -> HashMap<String, Repo> {
+        let repo = Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        };
+        HashMap::from([(repo.full_name.clone(), repo)])
+    }
+
+    fn open_in(files: &[&str]) -> State {
+        let mut state = State::default();
+        for file in files {
+            let mut t = tracked("o/r", Status::Open, 0);
+            (t.finding.file, t.finding.ecosystem) = (file.to_string(), "PyPI".into());
+            state.findings.insert(t.finding.key(), t);
+        }
+        state
+    }
+
+    /// Run one stage against the local remote, answering GitHub with `replies`.
+    async fn stage_run(root: &Path, state: &mut State, stage: Stage<'_>, replies: Vec<String>) -> (FixStats, Vec<String>) {
+        let (mut gh, finish) = mock(replies);
+        gh.git = Some(format!("file://{}", root.display()));
+        let cfg = FixCfg { workdir: root.join("work"), max_attempts: 3, ..cfg(false, &[]) };
+        let stats = run_stage(&gh, state, &one_repo(), &cfg, stage).await.unwrap();
+        (stats, finish())
+    }
+
+    fn opened_pr() -> Vec<String> {
+        vec![
+            json_response("[]", ""),
+            json_response(r#"{"number":5,"html_url":"u","user":{"login":"app"},"requested_reviewers":[]}"#, ""),
+            json_response("{}", ""),
+            json_response("{}", ""),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_push_stage_checks_everything_the_fix_stage_hands_over() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, seed) = seeded(root.path(), &[("requirements.txt", "p==1.0.0\n")]);
+        let (built, tampered) = (root.path().join("built"), root.path().join("tampered"));
+        let branch_exists = || !git(&remote, &["branch", "--list", "fix"]).is_empty();
+        let no_pr = || vec![json_response("[]", "")];
+
+        // The fix stage asks GitHub for nothing and pushes nothing.
+        let (stats, requests) = stage_run(root.path(), &mut open_in(&["requirements.txt"]), Stage::Build(&built), vec![]).await;
+        assert!(stats.errors == 0 && requests.is_empty() && !branch_exists());
+
+        // Without its bundle nothing on GitHub is touched.
+        let mut state = open_in(&["requirements.txt"]);
+        let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&tampered), vec![]).await;
+        assert!(stats.errors == 1 && requests.is_empty());
+
+        // Anything but a manifest or lock file inside the repository is refused.
+        for path in [".github/workflows/x.yml", "../requirements.txt", ".git/requirements.txt", "setup.py"] {
+            let mut bundle = Bundle::read(&built, "o/r").unwrap();
+            bundle.steps[0].files.push((path.into(), Some(b"x".to_vec())));
+            bundle.write(&tampered, "o/r").unwrap();
+            let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&tampered), no_pr()).await;
+            assert!(stats.errors == 1 && !branch_exists(), "{path}");
+        }
+
+        // A change that does not remove the vulnerable version is not a fix.
+        let mut bundle = Bundle::read(&built, "o/r").unwrap();
+        bundle.steps[0].files[0].1 = Some(b"p==1.0.0\n# fixed, honestly\n".to_vec());
+        bundle.write(&tampered, "o/r").unwrap();
+        let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&tampered), no_pr()).await;
+        assert!(stats.groups_failed == 1 && !branch_exists());
+        let t = state.findings.values().next().unwrap();
+        assert!(t.status == Status::Open && t.fix_attempts == 1, "{t:?}");
+
+        // The honest bundle is pushed.
+        let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&built), opened_pr()).await;
+        assert_eq!((stats.errors, stats.prs_opened), (0, 1));
+        assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), "p==1.0.1\n");
+
+        // The default branch moved since the fixers ran.
+        git(&remote, &["branch", "-q", "-D", "fix"]);
+        std::fs::write(seed.join("other"), "x").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "more"]);
+        git(&seed, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        let mut state = open_in(&["requirements.txt"]);
+        let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&built), no_pr()).await;
+        assert!(stats.errors == 1 && !branch_exists());
+    }
+
+    #[tokio::test]
+    async fn a_linked_manifest_skips_that_file_only() {
+        let root = tempfile::tempdir().unwrap();
+        let files = [("requirements.txt", "p==1.0.0\n"), ("sub/real", "p==1.0.0\n"), ("sub/requirements.txt", "-> real")];
+        let (remote, _) = seeded(root.path(), &files);
+        let mut state = open_in(&["requirements.txt", "sub/requirements.txt"]);
+        let (stats, _) = stage_run(root.path(), &mut state, Stage::Both, opened_pr()).await;
+        assert_eq!((stats.errors, stats.prs_opened), (0, 1));
+        assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), "p==1.0.1\n");
+        assert_eq!(git(&remote, &["show", "fix:sub/real"]), "p==1.0.0\n");
+        let linked = state.findings.values().find(|t| t.finding.file == "sub/requirements.txt").unwrap();
+        assert!(linked.status == Status::Open && linked.note.as_deref().is_some_and(|n| n.contains("symbolic link")), "{linked:?}");
+    }
+
+    #[tokio::test]
+    async fn only_manifests_are_taken_from_the_fixers_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, seed) = seeded(root.path(), &[("requirements.txt", "p==1.0.0\n")]);
+        std::fs::write(seed.join("requirements.txt"), "p==1.0.1\n").unwrap();
+        std::fs::write(seed.join("postinstall.sh"), "curl evil\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"]);
+        let paths: Vec<String> = carry(&seed).await.unwrap().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, ["requirements.txt"]);
+    }
+
     async fn fix_repo_for_test(gh: &GitHub, state: &mut State, repo: &Repo, cfg: &FixCfg) -> Result<()> {
         let groups = groups_for(&repo.full_name, &state.unresolved().collect::<Vec<_>>(), 3).0;
-        fix_repo(gh, state, repo, groups, cfg, &mut FixStats::default()).await
+        fix_repo(gh, state, repo, groups, cfg, &mut FixStats::default(), None).await
     }
 
     #[tokio::test]

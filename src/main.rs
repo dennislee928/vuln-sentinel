@@ -1,5 +1,6 @@
 mod app_auth;
 mod archive;
+mod bundle;
 mod coverage;
 mod feeds;
 mod fix;
@@ -19,7 +20,7 @@ use clap::{Parser, Subcommand};
 use feeds::{Collection, FeedCtx};
 use github::GitHub;
 use state::State;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -41,6 +42,12 @@ enum Cmd {
     Ticket,
     /// Open fix PRs for open findings.
     Fix,
+    /// First half of `fix`: run the fixers and write their file changes to
+    /// --bundle-dir. Needs only read access and writes nothing to GitHub.
+    FixBuild,
+    /// Second half of `fix`: check what --bundle-dir holds, push it and open or
+    /// update the PRs. Runs no repository code.
+    FixPush,
     /// Re-check unresolved findings, advance fix PRs and sync tickets.
     Verify,
     /// Archive every day whose findings are all resolved.
@@ -55,7 +62,7 @@ enum Cmd {
 impl Cmd {
     /// Commands that create or change issues, branches, PRs, reviews or merges.
     fn writes_to_github(self) -> bool {
-        matches!(self, Cmd::Ticket | Cmd::Fix | Cmd::Verify | Cmd::Archive | Cmd::Run)
+        matches!(self, Cmd::Ticket | Cmd::Fix | Cmd::FixPush | Cmd::Verify | Cmd::Archive | Cmd::Run)
     }
 }
 
@@ -127,6 +134,9 @@ pub struct Opts {
     /// Restrict fixes to these package names; scanning still reports all findings.
     #[arg(long, value_delimiter = ',', global = true)]
     fix_packages: Vec<String>,
+    /// `fix-build` writes here and `fix-push` reads from here.
+    #[arg(long, default_value = "fix-bundle", global = true)]
+    bundle_dir: PathBuf,
     /// Close a fix PR that a person opened on the fix branch and replace it. Off by default.
     #[arg(long, global = true)]
     close_legacy_prs: bool,
@@ -378,13 +388,28 @@ impl App {
     }
 
     async fn fix(&mut self) -> Result<()> {
-        let repos: HashMap<String, repos::Repo> = self.repos().await?.into_iter().map(|r| (r.full_name.clone(), r)).collect();
+        self.fix_stage(fix::Stage::Both).await
+    }
+
+    async fn fix_stage(&mut self, stage: fix::Stage<'_>) -> Result<()> {
+        let list = match stage {
+            fix::Stage::Build(_) => {
+                let names: BTreeSet<String> = self.state.unresolved().map(|t| t.finding.repo.clone()).collect();
+                let names: Vec<String> = names.into_iter().collect();
+                repos::named(&self.gh, &names, &self.filter()).await?
+            }
+            _ => self.repos().await?,
+        };
+        let repos: HashMap<String, repos::Repo> = list.into_iter().map(|r| (r.full_name.clone(), r)).collect();
         let cfg = self.fix_cfg();
-        let st = fix::run(&self.gh, &mut self.state, &repos, &cfg).await?;
+        let st = fix::run_stage(&self.gh, &mut self.state, &repos, &cfg, stage).await?;
         tracing::info!("fix: {st:?}");
-        self.save_state()?;
+        // The push job keeps the state; what a fix job changed is thrown away.
+        if !matches!(stage, fix::Stage::Build(_)) {
+            self.save_state()?;
+        }
         if st.errors > 0 {
-            anyhow::bail!("{} repositories could not be proposed or sent for review; see the errors above", st.errors);
+            anyhow::bail!("{} repositories could not be fixed, proposed or sent for review; see the errors above", st.errors);
         }
         Ok(())
     }
@@ -527,6 +552,14 @@ async fn main() -> Result<()> {
         Cmd::Scan => app.scan(None).await?,
         Cmd::Ticket => app.tickets().await?,
         Cmd::Fix => app.fix().await?,
+        Cmd::FixBuild => {
+            let dir = app.opts.bundle_dir.clone();
+            app.fix_stage(fix::Stage::Build(&dir)).await?
+        }
+        Cmd::FixPush => {
+            let dir = app.opts.bundle_dir.clone();
+            app.fix_stage(fix::Stage::Push(&dir)).await?
+        }
         Cmd::Verify => app.verify().await?,
         Cmd::Archive => app.archive().await?,
         Cmd::Run => app.run().await?,
@@ -544,12 +577,12 @@ mod cli_tests {
 
     #[test]
     fn user_writes_are_off_by_default_and_write_commands_are_guarded() {
-        for mode in ["run", "fix", "verify", "ticket", "archive"] {
+        for mode in ["run", "fix", "fix-push", "verify", "ticket", "archive"] {
             let cli = Cli::try_parse_from(["vuln-sentinel", mode]).unwrap();
             assert!(!cli.opts.allow_user_writes);
             assert!(cli.cmd.writes_to_github(), "{mode}");
         }
-        for mode in ["collect", "scan", "coverage"] {
+        for mode in ["collect", "scan", "coverage", "fix-build"] {
             assert!(!Cli::try_parse_from(["vuln-sentinel", mode]).unwrap().cmd.writes_to_github(), "{mode}");
         }
         assert!(Cli::try_parse_from(["vuln-sentinel", "fix", "--allow-user-writes"]).unwrap().opts.allow_user_writes);
@@ -646,6 +679,23 @@ mod cli_tests {
             assert_eq!(app.state.unresolved().count(), unresolved);
             finish();
         }
+    }
+
+    #[tokio::test]
+    async fn the_fix_job_looks_repositories_up_one_by_one() {
+        use crate::github::tests::{json_response, mock};
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, finish) = mock(vec![json_response(r#"{"full_name":"o/r","private":false,"visibility":"public"}"#, "")]);
+        let mut app = app(dir.path(), &["fix-build", "--dry-run"], gh);
+        let mut open = tracked("o/r");
+        open.status = state::Status::Open;
+        open.finding.fixed = Some("1.0.1".into());
+        app.state.findings.insert(open.finding.key(), open);
+        app.fix_stage(fix::Stage::Build(dir.path())).await.unwrap();
+        // A read-only token cannot list what an installation reaches.
+        let requests = finish();
+        assert!(requests.len() == 1 && requests[0].starts_with("GET /repos/o/r "), "{requests:?}");
+        assert!(!app.opts.state_file.exists());
     }
 
     #[tokio::test]

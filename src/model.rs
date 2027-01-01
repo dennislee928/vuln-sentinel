@@ -208,6 +208,17 @@ pub fn cmp_versions(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Versions in the same line are meant to be compatible: the major version, and
+/// for npm and crates.io before 1.0 the minor version too.
+pub fn compat_line(ecosystem: &str, version: &str) -> String {
+    let mut parts = version.trim().trim_start_matches(['v', 'V', '=']).split(['.', '-', '+']);
+    let major = parts.next().unwrap_or_default();
+    match parts.next() {
+        Some(minor) if major == "0" && matches!(ecosystem, "npm" | "crates.io") => format!("0.{minor}"),
+        _ => major.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

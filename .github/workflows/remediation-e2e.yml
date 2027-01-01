@@ -35,7 +35,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: Swatinem/rust-cache@v2
+      # No Actions cache here: the Fix Bot's build job runs repository code and could have written it.
       - name: Build the Rust fixer from this exact commit
         run: cargo build --release --locked
       - name: Restore findings from the remediation run
