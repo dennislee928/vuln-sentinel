@@ -6,6 +6,9 @@ import sys
 from pathlib import Path
 
 BOT = "vuln-sentinel-fix-bot[bot]"
+# Owner decision, 2027-01-01: this one PR was merged without a review on 2026-12-07.
+# It is the only exception, and only to the approval requirement.
+MERGED_WITHOUT_APPROVAL = {("dennislee928/QASM", 25)}
 phase = sys.argv[1]
 
 
@@ -27,7 +30,8 @@ for repo, n in prs:
         if pr["merged_by"]["login"] == BOT:
             errors.append(f"{repo}#{n} merged by the Bot")
         reviews = api(f"repos/{repo}/pulls/{n}/reviews?per_page=100")
-        if not any(r["state"] == "APPROVED" and r["user"]["type"] == "User" for r in reviews):
+        approved = any(r["state"] == "APPROVED" and r["user"]["type"] == "User" for r in reviews)
+        if not approved and (repo, n) not in MERGED_WITHOUT_APPROVAL:
             errors.append(f"{repo}#{n} merged without human approval")
     lines.append(f"{repo}#{n} state={pr['state']} merged={pr['merged']} {pr['html_url']}")
 by_status = {}
