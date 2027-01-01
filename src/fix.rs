@@ -177,6 +177,9 @@ fn fixer_home() -> PathBuf {
     std::env::temp_dir().join(format!("vuln-sentinel-home-{}", std::process::id()))
 }
 
+/// Remotes git may use in a subprocess. Tests never leave the machine.
+const ALLOWED_PROTOCOLS: &str = if cfg!(test) { "file" } else { "https:file" };
+
 async fn sh(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     sh_env(dir, prog, args, &[]).await
 }
@@ -212,6 +215,18 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
         .env("YARN_IGNORE_PATH", "1")
         .env("YARN_ENABLE_SCRIPTS", "false")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Git started by repository tools: no password program from any config,
+        // and no ssh, which finds the user's keys whatever HOME says.
+        .env("GIT_ASKPASS", "true")
+        .env("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS)
+        // A repository's .npmrc must not choose the program npm runs as git.
+        .env("npm_config_git", "git")
+        // Poetry's own git library starts ssh itself and asks the keyring for
+        // https logins; a repository's poetry.toml cannot override these.
+        .env("POETRY_SYSTEM_GIT_CLIENT", "true")
+        .env("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+        // Go fetches with git only: Mercurial over ssh is not limited by git's settings.
+        .env("GOVCS", "*:git")
         .env("CI", "true")
         .env("npm_config_ignore_scripts", "true")
         .env("COMPOSER_NO_INTERACTION", "1")
@@ -1429,6 +1444,42 @@ mod tests {
         let auth = git_auth("ghs_token");
         assert!(auth.iter().all(|(_, v)| !v.contains("ghs_token")));
         assert!(!std::fs::read_to_string(dir.path().join(".git/config")).unwrap().contains("extraheader"));
+    }
+
+    #[tokio::test]
+    async fn git_started_by_a_subprocess_asks_for_no_password_and_uses_no_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stand-ins that only leave a mark. Neither the keychain nor ssh is reached.
+        let ask = dir.path().join("ask.sh");
+        std::fs::write(&ask, format!("#!/bin/sh\ntouch '{}'\necho x\n", dir.path().join("asked").display())).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&ask).status().unwrap();
+        sh(dir.path(), "git", &["init", "-q"]).await.unwrap();
+        sh(dir.path(), "git", &["config", "core.askPass", &ask.display().to_string()]).await.unwrap();
+
+        let fill = "printf 'protocol=https\\nhost=example.invalid\\n\\n' | git credential fill";
+        let _ = sh(dir.path(), "sh", &["-c", fill]).await;
+        assert!(!dir.path().join("asked").exists(), "a password program from the git config ran");
+
+        let dial = "GIT_SSH_COMMAND='touch dialled; false' git ls-remote git@example.invalid:o/r.git";
+        let e = sh(dir.path(), "sh", &["-c", dial]).await.unwrap_err().to_string();
+        assert!(!dir.path().join("dialled").exists(), "ssh was started: {e}");
+    }
+
+    #[tokio::test]
+    async fn poetry_and_go_are_kept_away_from_the_users_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = sh(dir.path(), "env", &[]).await.unwrap();
+        for setting in ["POETRY_SYSTEM_GIT_CLIENT=true", "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring", "GOVCS=*:git"] {
+            assert!(env.lines().any(|l| l == setting), "{setting} is not set");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repository_npmrc_cannot_replace_git() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::write(dir.path().join(".npmrc"), "git=./swapped\n").unwrap();
+        assert_eq!(sh(dir.path(), "npm", &["config", "get", "git"]).await.unwrap().trim(), "git");
     }
 
     fn cfg(auto_merge: bool, reviewers: &[&str]) -> FixCfg {

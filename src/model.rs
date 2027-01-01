@@ -213,6 +213,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn locked_crates_are_past_advisories_and_yanks() {
+        let lock: toml::Table = include_str!("../Cargo.lock").parse().unwrap();
+        let packages = lock["package"].as_array().unwrap();
+        for (name, minimum, yanked) in [
+            ("serde_json", "1.0.157", ""),
+            ("url", "2.5.9", ""),
+            ("pin-project-lite", "0.2.0", "0.2.17"),
+            ("serde", "1.0.0", "1.0.229"),
+            ("serde_core", "1.0.0", "1.0.229"),
+            ("serde_derive", "1.0.0", "1.0.229"),
+        ] {
+            let version = packages.iter().find(|p| p["name"].as_str() == Some(name)).unwrap()["version"].as_str().unwrap();
+            assert!(cmp_versions(version, minimum) != Ordering::Less && version != yanked, "{name} {version}");
+        }
+    }
+
+    #[test]
     fn version_ordering() {
         assert_eq!(cmp_versions("1.2.10", "1.2.9"), Ordering::Greater);
         assert_eq!(cmp_versions("v1.2.3", "1.2.3"), Ordering::Equal);
