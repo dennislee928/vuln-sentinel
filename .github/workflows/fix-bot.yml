@@ -50,14 +50,17 @@ jobs:
           # Actions plan, so a fix PR could never pass the approval+CI gate.
           # GITHUB_TOKEN sees only public repos of other accounts, so anything else is skipped.
           public='[]'
+          skipped=0
           for r in $(jq -r '.[]' <<<"$list"); do
             if [[ "$(gh api "repos/$r" --jq .visibility 2>/dev/null)" == "public" ]]; then
               public=$(jq -c --arg r "$r" '. + [$r]' <<<"$public")
             else
-              echo "::notice::skipping $r: not a public repository"
+              skipped=$((skipped + 1))
             fi
           done
           list=$public
+          # Count only: this log is public and must not name a private repository.
+          echo "::notice::skipped $skipped target(s) that are not public"
           [[ "$list" != "[]" ]] || { echo "::error::no public targets"; exit 1; }
           echo "targets: $list"
           echo "list=$list" >> "$GITHUB_OUTPUT"
@@ -99,6 +102,8 @@ jobs:
       - uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.DRY_RUN != 'true' }}
       - run: cargo build --release --locked
       - name: Restore state from the last successful fix run
         if: env.DRY_RUN != 'true'
@@ -120,9 +125,9 @@ jobs:
           private-key: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
           owner: ${{ steps.target.outputs.owner }}
           repositories: ${{ steps.target.outputs.name }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-issues: write
+          permission-contents: ${{ env.DRY_RUN == 'true' && 'read' || 'write' }}
+          permission-pull-requests: ${{ env.DRY_RUN == 'true' && 'read' || 'write' }}
+          permission-issues: ${{ env.DRY_RUN == 'true' && 'read' || 'write' }}
       - name: Preflight - merge gate ruleset holds for the Bot (read-only)
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -165,7 +170,7 @@ jobs:
           path: state/findings.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.DRY_RUN != 'true'
         with:
           name: fix-bot-reports-${{ steps.target.outputs.owner }}-${{ steps.target.outputs.name }}
           path: reports/

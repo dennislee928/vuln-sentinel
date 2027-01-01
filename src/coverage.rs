@@ -140,7 +140,7 @@ pub async fn collect(pat: &GitHub, app: &GitHub, filter: &RepoFilter, concurrenc
             .paginate_all("/installation/repositories?per_page=100", Some("repositories"), 100)
             .await
             .with_context(|| format!("listing repositories of installation {id} ({account})"))?;
-        let repositories = raw.iter().filter_map(|r| r["full_name"].as_str().map(str::to_string)).collect();
+        let repositories = raw.iter().filter(|r| repos::is_public(r)).filter_map(|r| r["full_name"].as_str().map(str::to_string)).collect();
         // The token's granted permissions are authoritative; fall back to the
         // installation's configured permissions if the response omitted them.
         let permissions = if granted.is_empty() { permissions } else { granted };
@@ -263,13 +263,16 @@ mod tests {
         use crate::github::tests::{json_response, mock};
         let (gh, finish) = mock(vec![
             // PAT: scan targets.
-            json_response(r#"[{"full_name":"me/a"},{"full_name":"org/b"},{"full_name":"org/c"}]"#, ""),
+            json_response(
+                r#"[{"full_name":"me/a","private":false,"visibility":"public"},{"full_name":"org/b","private":false,"visibility":"public"},{"full_name":"org/c","private":false,"visibility":"public"}]"#,
+                "",
+            ),
             // App JWT: installations.
             json_response(r#"[{"id":1,"account":{"login":"me"}},{"id":2,"account":{"login":"org"}}]"#, ""),
             json_response(r#"{"token":"ghs_FAKE1","permissions":{"contents":"write","pull_requests":"write","issues":"write"}}"#, ""),
-            json_response(r#"{"total_count":1,"repositories":[{"full_name":"me/a"}]}"#, ""),
+            json_response(r#"{"total_count":1,"repositories":[{"full_name":"me/a","private":false,"visibility":"public"}]}"#, ""),
             json_response(r#"{"token":"ghs_FAKE2","permissions":{"contents":"read"}}"#, ""),
-            json_response(r#"{"total_count":1,"repositories":[{"full_name":"org/b"}]}"#, ""),
+            json_response(r#"{"total_count":1,"repositories":[{"full_name":"org/b","private":false,"visibility":"public"}]}"#, ""),
             // CI checks for the two visible targets (concurrency 1 keeps order).
             json_response(r#"{"workflows":[{"state":"active","path":".github/workflows/ci.yml"}]}"#, ""),
             json_response(r#"{"workflows":[{"state":"active","path":"dynamic/dependabot/dependabot-updates"}]}"#, ""),

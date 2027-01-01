@@ -10,7 +10,7 @@ A GitHub Action, written in Rust, that runs every day and:
 
 ## Quick start
 
-Create a **private** ops repository; reports list private repos and their vulnerabilities. Then:
+Only public repositories are scanned and reported. A repository that is private, internal or whose visibility cannot be confirmed is left out, and one that turns private is removed from state, reports, archives, coverage files and tracker issues on the next run. Git history and issue edit history keep what was written earlier. Then, in your ops repository:
 
 ```bash
 gh secret set SENTINEL_TOKEN   # classic PAT: repo, workflow, read:org (authorize SSO for orgs if required)
@@ -87,7 +87,7 @@ A source that is missing its key, or that errors, is shown in the report as *ski
 | PHP | `composer.lock` | `composer update name --with-dependencies --no-install` |
 | Dart | `pubspec.lock` | `dart pub upgrade name` |
 
-\* Scanned only. When no fix exists, or the fixer can't apply one, the issue gets a note and Dependabot security updates are switched on for that repository.
+\* Scanned only. When no fix exists, or the fixer can't apply one, the issue gets a note.
 
 A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone.
 
@@ -96,8 +96,10 @@ A change is committed only after re-parsing the lockfile confirms the vulnerable
 Set `fix-reviewers` and `fix-assignees` (comma-separated GitHub logins) to request human review and assign fix PRs. The scoped token supplied through `token` is used for pushes, PR creation and review requests; use `auth-mode: app` with an installation token for Bot authorship. `fix-packages` optionally limits remediation to named packages while scans and reports continue to include every finding. Fix PRs link related issues without closing keywords, so issues close only after verification finds the vulnerable versions gone from the default branch.
 
 - Automatic merging defaults to **off** in both the Action and CLI. Production remediation workflows should explicitly set `auto-merge: "false"` and `merge-without-checks: "false"`.
-- With `auto-merge: false`, neither GitHub auto-merge enablement nor the direct merge API runs. Existing auto-merge is disabled on tracked open fix PRs during `verify`, and before updating an existing fix PR. Dry runs do not change GitHub settings or PRs.
-- If you explicitly opt into `auto-merge: true`, GitHub auto-merge is requested when required checks exist and repository settings already permit it. Otherwise `verify` merges after all checks pass. Repositories with no CI require manual merge unless `merge-without-checks: true` is also set.
+- vuln-sentinel never uses GitHub's server-side auto-merge and never changes repository settings. Auto-merge already queued on a tracked fix PR is cancelled.
+- If you explicitly opt into `auto-merge: true`, `verify` merges a fix PR only after every login in `fix-reviewers` approved its current head commit and all checks pass. With no reviewer configured, nothing is merged. Repositories with no CI also need `merge-without-checks: true`.
+- Fixers run with a cleared environment, a temporary HOME, no git credential helper and a clone that holds no token; the token is used only to push from a second clone that no fixer has touched. Fixers still run code from the target repository as the same user (`cargo update` honours `.cargo/config.toml`, for example `build.rustc`; Bundler and Yarn run repository code too). That code can read files and system keychains your user can read, so run `fix` only against repositories you trust, preferably on a disposable runner.
+- A dry run writes no file, issue, branch or pull request.
 - If a fix PR is closed without merging, its findings go back to *open* and are retried. After `max-fix-attempts` tries the package is left to a human.
 
 ## Lifecycle
