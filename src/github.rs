@@ -13,6 +13,9 @@ pub struct GitHub {
     token: String,
     #[cfg(test)]
     api: Option<String>,
+    /// Test double for github.com git.
+    #[cfg(test)]
+    pub(crate) git: Option<String>,
 }
 
 impl GitHub {
@@ -22,7 +25,18 @@ impl GitHub {
             token,
             #[cfg(test)]
             api: None,
+            #[cfg(test)]
+            git: None,
         }
+    }
+
+    /// Where a repository is cloned from and pushed to. Never carries the token.
+    pub fn git_url(&self, repo: &str) -> String {
+        #[cfg(test)]
+        if let Some(base) = &self.git {
+            return format!("{base}/{repo}.git");
+        }
+        format!("https://github.com/{repo}.git")
     }
 
     pub fn token(&self) -> &str {
@@ -55,7 +69,7 @@ impl GitHub {
             let resp = match rb.send().await {
                 Ok(r) => r,
                 Err(e) if attempt < 5 => {
-                    tracing::warn!("github {path}: {e}; retrying");
+                    tracing::warn!("github request failed ({}); retrying", if e.is_timeout() { "timeout" } else { "connection" });
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                     continue;
@@ -79,7 +93,7 @@ impl GitHub {
                         Some(Duration::from_secs(secs as u64))
                     })
                     .unwrap_or(delay);
-                tracing::warn!("github {path}: {s}; backing off {wait:?}");
+                tracing::warn!("github: {s}; backing off {wait:?}");
                 tokio::time::sleep(wait).await;
                 delay *= 2;
                 continue;
@@ -284,6 +298,8 @@ pub(crate) mod tests {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // macOS hands down the listener's non-blocking mode.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut bytes = Vec::new();
                 let mut buf = [0; 4096];
@@ -343,6 +359,12 @@ pub(crate) mod tests {
         let (gh, finish) = mock(vec![json_response(r#"[{"n":1}]"#, "Link: <{base}/x?page=2>; rel=\"next\"\r\n")]);
         assert_eq!(gh.paginate("/x", None, 1).await.unwrap().len(), 1);
         finish();
+    }
+
+    #[test]
+    fn the_clone_url_holds_no_token() {
+        let gh = GitHub::new(reqwest::Client::new(), "ghs_secret".into());
+        assert_eq!(gh.git_url("o/r"), "https://github.com/o/r.git");
     }
 
     #[test]

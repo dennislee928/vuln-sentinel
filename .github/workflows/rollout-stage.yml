@@ -43,6 +43,8 @@ jobs:
       - uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ inputs.phase != 'scan' }}
       - run: cargo build --release --locked
       - name: Read stage targets
         id: targets
@@ -82,9 +84,20 @@ jobs:
           private-key: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
           owner: ${{ inputs.owner }}
           repositories: ${{ steps.targets.outputs.names }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-issues: write
+          permission-contents: ${{ inputs.phase == 'scan' && 'read' || 'write' }}
+          permission-pull-requests: ${{ inputs.phase == 'scan' && 'read' || 'write' }}
+          permission-issues: ${{ inputs.phase == 'scan' && 'read' || 'write' }}
+      - name: Preflight - merge gate ruleset holds for every fix target (read-only)
+        if: inputs.phase == 'fix'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          FIX: ${{ steps.targets.outputs.fix }}
+          STATIC_ONLY: '1'
+        run: |
+          set -euo pipefail
+          for r in ${FIX//,/ }; do
+            REPO="$r" scripts/check-merge-gate.sh
+          done
       - name: Run phase
         env:
           VS_TOKEN: ${{ steps.bot.outputs.token }}
@@ -118,7 +131,7 @@ jobs:
           path: state/findings.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.phase != 'scan'
         with:
           name: rollout-reports
           path: reports/
