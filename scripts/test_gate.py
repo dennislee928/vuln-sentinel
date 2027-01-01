@@ -20,13 +20,13 @@ def executable(path, text):
 
 
 class CheckRollout(unittest.TestCase):
-    def run_check(self, repo, number, author=BOT, merged_by="owner", reviews=()):
+    def run_check(self, repo, number, author=BOT, merged_by="owner", pages=()):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             pr = {"user": {"login": author}, "auto_merge": None, "merged": True, "merged_by": {"login": merged_by},
-                  "state": "closed", "html_url": "u"}
+                  "state": "closed", "html_url": "u", "head": {"sha": "head"}}
             responses = {f"repos/{repo}/pulls/{number}": pr,
-                         f"repos/{repo}/pulls/{number}/reviews?per_page=100": list(reviews)}
+                         f"repos/{repo}/pulls/{number}/reviews?per_page=100": list(pages)}
             executable(tmp / "bin/gh", f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(json.loads({json.dumps(json.dumps(responses))})[sys.argv[2]]))\n")
             state = {"findings": {"k": {"finding": {"repo": repo}, "pr": {"number": number}, "status": "resolved"}}, "days": {}}
             (tmp / "state").mkdir()
@@ -46,6 +46,21 @@ class CheckRollout(unittest.TestCase):
                 result = self.run_check(repo, number)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("merged without human approval", result.stderr)
+
+    def test_only_the_reviewers_approval_of_the_merged_head_counts(self):
+        def review(state="APPROVED", sha="head", login="dennislee928"):
+            return {"user": {"login": login, "type": "User"}, "state": state, "commit_id": sha}
+
+        for name, pages, ok in [
+            ("approved", [[review()]], True),
+            ("approved on a later page", [[review("COMMENTED")], [review()]], True),
+            ("older head", [[review(sha="old")]], False),
+            ("changes requested later", [[review()], [review("CHANGES_REQUESTED")]], False),
+            ("someone else", [[review(login="other")]], False),
+        ]:
+            with self.subTest(name):
+                result = self.run_check("dennislee928/other", 1, pages=pages)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
 
     def test_the_exception_covers_only_the_missing_approval(self):
         for kwargs, error in [({"author": "owner"}, "author owner"), ({"merged_by": BOT}, "merged by the Bot")]:

@@ -170,7 +170,7 @@ pub struct Finding {
 impl Finding {
     /// Stable identity used for state tracking and issue markers.
     pub fn key(&self) -> String {
-        format!("{}:{}:{}:{}:{}", self.repo, self.file, self.ecosystem, self.package, self.vuln_id)
+        format!("{}:{}:{}:{}:{}:{}", self.repo, self.file, self.ecosystem, self.package, self.version, self.vuln_id)
     }
 }
 

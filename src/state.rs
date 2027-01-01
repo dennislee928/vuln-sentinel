@@ -36,6 +36,10 @@ pub struct PrRef {
     pub number: u64,
     pub url: String,
     pub auto_merge: bool,
+    /// Head commit a review was last requested for. A request the owner
+    /// removed is not repeated until the head changes.
+    #[serde(default)]
+    pub review_asked: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +82,10 @@ pub struct Reconciled {
     pub reopened: usize,
 }
 
+fn major(version: &str) -> &str {
+    version.trim_start_matches('v').split('.').next().unwrap_or_default()
+}
+
 impl Tracked {
     /// Tickets and fixes are per (repo, ecosystem, package).
     pub fn group(&self) -> String {
@@ -106,7 +114,19 @@ impl State {
             return Ok(State::default());
         }
         let s = std::fs::read_to_string(path)?;
-        serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))
+        let mut state: State = serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+        // Keys are rebuilt, which carries entries saved without a version over.
+        state.findings = std::mem::take(&mut state.findings)
+            .into_values()
+            .map(|mut t| {
+                // pnpm snapshot keys once leaked into versions: `1.0.0': {}`.
+                if let Some((version, _)) = t.finding.version.split_once('\'') {
+                    t.finding.version = version.to_string();
+                }
+                (t.finding.key(), t)
+            })
+            .collect();
+        Ok(state)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -131,6 +151,20 @@ impl State {
         let mut r = Reconciled::default();
         let seen: HashSet<String> = findings.iter().map(Finding::key).collect();
         for f in findings {
+            // A version that moved within its major is the same finding: keep
+            // its dates, issue and PR under the new key.
+            if !self.findings.contains_key(&f.key()) {
+                let same = |t: &Tracked| {
+                    let o = &t.finding;
+                    (&o.repo, &o.file, &o.ecosystem, &o.package, &o.vuln_id) == (&f.repo, &f.file, &f.ecosystem, &f.package, &f.vuln_id)
+                        && major(&o.version) == major(&f.version)
+                        && t.status != Status::Resolved
+                };
+                let moved = self.findings.iter().find(|(k, t)| !seen.contains(*k) && same(t)).map(|(k, _)| k.clone());
+                if let Some(t) = moved.and_then(|k| self.findings.remove(&k)) {
+                    self.findings.insert(f.key(), t);
+                }
+            }
             match self.findings.get_mut(&f.key()) {
                 Some(t) => {
                     if t.status == Status::Resolved {
@@ -192,6 +226,42 @@ mod tests {
             severity: None,
             fixed: Some("1.0.1".into()),
             new_today: false,
+        }
+    }
+
+    #[test]
+    fn one_advisory_on_two_versions_is_two_findings() {
+        let mut s = State::default();
+        let now = Utc::now();
+        let scanned: HashSet<String> = ["me/a".to_string()].into();
+        let at = |version: &str| Finding { version: version.into(), ..f("me/a", "x") };
+        s.reconcile(&[at("1.0.0"), at("2.0.0")], &scanned, "2026-10-28", now);
+        assert_eq!(s.findings.len(), 2);
+    }
+
+    #[test]
+    fn saved_state_keeps_dates_and_issues() {
+        let mut s = State::default();
+        let first = Utc::now() - chrono::Duration::days(9);
+        let scanned: HashSet<String> = ["me/a".to_string()].into();
+        s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-01", first);
+        let mut t = s.findings.pop_first().unwrap().1;
+        t.issue = Some(IssueRef { repo: "me/a".into(), number: 7, url: String::new(), body_hash: 0, open: true });
+        t.finding.version = "1.0.0': {}".into();
+        // As saved before keys held a version.
+        s.findings.insert("me/a:Cargo.lock:crates.io:x:RUSTSEC-1".into(), t);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        s.save(&path).unwrap();
+        let mut s = State::load(&path).unwrap();
+        let (key, t) = s.findings.first_key_value().unwrap();
+        assert!(*key == t.finding.key() && t.finding.version == "1.0.0", "{key}");
+        // The same finding, then a partial upgrade: one entry throughout.
+        for version in ["1.0.0", "1.0.1"] {
+            let r = s.reconcile(&[Finding { version: version.into(), ..f("me/a", "x") }], &scanned, "2026-10-28", Utc::now());
+            assert_eq!(r, Reconciled::default(), "{version}");
+            let t = s.findings.values().next().unwrap();
+            assert_eq!((s.findings.len(), t.first_seen, t.issue.as_ref().map(|i| i.number)), (1, first, Some(7)));
         }
     }
 
