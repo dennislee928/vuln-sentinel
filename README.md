@@ -77,19 +77,18 @@ A source that is missing its key, or that errors, is shown in the report as *ski
 
 ## Supported lockfiles and fixers
 
+All of these are scanned and get issues. Fix PRs are opened for four:
+
 | Ecosystem | Files | Fix |
 |---|---|---|
 | Rust | `Cargo.lock` | `cargo update -p name@old --precise fixed` |
-| npm / Yarn / pnpm | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` | bump the direct dependency, or add `overrides` / `resolutions` / `pnpm.overrides`, then regenerate the lockfile with scripts disabled |
+| npm | `package-lock.json` (version 3) | bump the direct dependency or add `overrides`, then regenerate the lockfile with scripts disabled |
 | Go | `go.mod` | `go get mod@fixed && go mod tidy` |
-| Python | `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`* | rewrite the pin / `poetry update --lock` / `uv lock --upgrade-package` |
-| Ruby | `Gemfile.lock` | `bundle lock --update name` |
-| PHP | `composer.lock` | `composer update name --with-dependencies --no-install` |
-| Dart | `pubspec.lock` | `dart pub upgrade name` |
+| Python | `requirements*.txt` without file hashes | rewrite the pin |
 
-\* Scanned only. When no fix exists, or the fixer can't apply one, the issue gets a note.
+`yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock` and `pubspec.lock` are left to a person, and the issue says so.
 
-A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone.
+A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone, and only if it is allowed: an existing package changes its version, address, integrity value and dependency list, under the same name and registry; a new package comes from the public registry with an integrity value; Go takes no new module. Anything else is left to a person, with the reason in the issue.
 
 ## Merge policy
 

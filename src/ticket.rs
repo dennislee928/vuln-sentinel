@@ -119,7 +119,8 @@ fn issue_body(group: &str, items: &[&Tracked], cfg: &TicketCfg) -> String {
     if let Some(pr) = items.iter().find_map(|t| t.pr.as_ref()) {
         let _ = writeln!(b, "\nFix PR: {}{}", pr.url, if pr.auto_merge { " (auto-merge enabled)" } else { "" });
     }
-    if let Some(n) = items.iter().find_map(|t| t.note.as_ref()) {
+    let notes: BTreeSet<&String> = items.iter().filter_map(|t| t.note.as_ref()).collect();
+    for n in notes {
         let _ = writeln!(b, "\n> {n}");
     }
     if let Some(r) = &cfg.tracker_repo {
