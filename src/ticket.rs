@@ -277,6 +277,22 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
         if cfg.dry_run {
             continue;
         }
+        // A person may have closed it. Only a scan that no longer finds the flaw
+        // closes an issue, so one closed by hand is opened again.
+        if open && issue.open {
+            if !cache.contains_key(&repo) {
+                match existing_issues(gh, &repo).await {
+                    Ok(found) => {
+                        cache.insert(repo.clone(), found);
+                    }
+                    Err(e) => tracing::warn!("cannot list issues, so not checking for closed ones: {e:#}"),
+                }
+            }
+            let found = cache.get(&repo).and_then(|issues| issues.get(&group));
+            if found.is_some_and(|i| i["number"] == issue.number && i["state"] == "closed") {
+                issue.open = false;
+            }
+        }
         let path = format!("/repos/{repo}/issues/{}", issue.number);
         let desired_state = if open { "open" } else { "closed" };
         let state_changed = issue.open != open;
@@ -538,6 +554,25 @@ mod tests {
         sync_tracker(&gh, &mut state, &cfg).await.unwrap();
         assert_eq!(state.tracker_issue, Some(8));
         finish();
+    }
+
+    #[tokio::test]
+    async fn an_issue_closed_by_hand_is_opened_again() {
+        use crate::github::tests::{json_response, mock};
+        let mut state = State::default();
+        let open = t("a", "HIGH", Some("1.0.1"), Status::Open);
+        let (repo, group) = (open.finding.repo.clone(), open.group());
+        state.findings.insert("k".into(), open);
+        let listed = |state: &str| json_response(&json!([{"number": 7, "state": state, "body": marker(&group)}]).to_string(), "");
+        let repos = HashSet::from([repo]);
+        // First run records the issue and writes its text once.
+        let (gh, finish) = mock(vec![listed("open"), json_response("{}", "")]);
+        sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+        finish();
+        let (gh, finish) = mock(vec![listed("closed"), json_response("{}", "")]);
+        assert_eq!(sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap().reopened, 1);
+        let requests = finish();
+        assert!(requests[1].starts_with("PATCH ") && requests[1].contains(r#""state":"open""#), "{requests:?}");
     }
 
     #[test]

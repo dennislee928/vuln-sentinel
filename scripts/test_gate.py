@@ -91,6 +91,28 @@ class RolloutPreflight(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((Path(tmp) / "seen").read_text().split(), ["o/good", "o/weak"])
 
+    def test_fix_phase_is_refused_before_anything_else_happens(self):
+        first = self.workflow.split("    steps:\n", 1)[1].split("\n      - ")[0]
+        self.assertIn("if: inputs.phase == 'fix'", first)
+        self.assertIn("exit 1", first)
+        fixes = [line for line in self.workflow.splitlines() if "vs fix " in line]
+        self.assertTrue(all("--dry-run" in line for line in fixes), fixes)
+
+
+class SeparatedJobsTest(unittest.TestCase):
+    """The job that runs repository code gets no secret and can only read."""
+
+    def test_build_jobs_hold_no_write_access(self):
+        for name in ("fix-target.yml", "remediation-e2e.yml"):
+            workflow = (ROOT / ".github/workflows" / name).read_text()
+            build = re.split(r"\n(?=  \w+:\n)", workflow.split("\n  build:\n", 1)[1])[0]
+            self.assertIn("permissions:\n      contents: read\n    steps:", build, name)
+            for forbidden in ("secrets.", "create-github-app-token", ": write", "rust-cache"):
+                self.assertNotIn(forbidden, build, name)
+            self.assertIn("fix-build", build, name)
+            self.assertNotIn("fix-push", build, name)
+            self.assertNotIn("vuln-sentinel fix ", workflow, name)
+
 
 if __name__ == "__main__":
     unittest.main()
