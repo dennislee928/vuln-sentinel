@@ -1,5 +1,6 @@
 //! The whole Fix Bot flow against a mock GitHub and OSV server and a local git
-//! remote: find, open issue and PR, request review, merge, rescan, close, reopen.
+//! remote: find, open issue and PR, request review, merge after approval, rescan,
+//! close, reopen.
 use super::*;
 use crate::github::tests::{json_response, mock_with};
 use serde_json::{json, Value};
@@ -15,6 +16,11 @@ struct Fake {
     requirements: String,
     issues: Vec<Value>,
     pr: Option<Value>,
+    reviews: Vec<Value>,
+    /// Bare repository holding the branches.
+    remote: std::path::PathBuf,
+    /// Issue updates received.
+    patches: usize,
 }
 
 impl Fake {
@@ -60,6 +66,7 @@ impl Fake {
                 issue
             }
             ("PATCH", ["repos", _, _, "issues", n]) => {
+                self.patches += 1;
                 let issue = &mut self.issues[n.parse::<usize>().unwrap() - 1];
                 for (k, v) in body.as_object().unwrap() {
                     issue[k] = v.clone();
@@ -75,6 +82,8 @@ impl Fake {
                 pr["merged"] = json!(false);
                 pr["user"] = json!({"login": BOT, "type": "Bot"});
                 pr["requested_reviewers"] = json!([]);
+                let branch = body["head"].as_str().unwrap();
+                pr["head"] = json!({"sha": git(&self.remote, &["rev-parse", branch]).trim()});
                 pr["html_url"] = json!("https://github.com/o/r/pull/100");
                 self.pr = Some(pr.clone());
                 pr
@@ -86,7 +95,19 @@ impl Fake {
                 pr["title"] = body["title"].clone();
                 pr.clone()
             }
-            ("GET", ["repos", "o", "r", "pulls", "100", "reviews"]) => json!([]),
+            ("GET", ["repos", "o", "r", "pulls", "100", "reviews"]) => json!(self.reviews),
+            ("GET", ["repos", "o", "r", "commits", _, "check-runs"]) => {
+                json!({"check_runs": [{"status": "completed", "conclusion": "success"}]})
+            }
+            ("GET", ["repos", "o", "r", "commits", _, "status"]) => json!({"statuses": []}),
+            ("PUT", ["repos", "o", "r", "pulls", "100", "merge"]) => {
+                let pr = self.pr.as_mut().unwrap();
+                (pr["state"], pr["merged"]) = (json!("closed"), json!(true));
+                let sha = body["sha"].as_str().unwrap().to_string();
+                git(&self.remote, &["update-ref", "refs/heads/main", &sha]);
+                json!({"merged": true})
+            }
+            ("DELETE", ["repos", "o", "r", "git", "refs", ..]) => json!({}),
             ("POST", ["repos", "o", "r", "pulls", "100", "requested_reviewers"]) => {
                 let pr = self.pr.as_mut().unwrap();
                 pr["requested_reviewers"] =
@@ -131,7 +152,7 @@ async fn find_propose_review_merge_rescan_close_and_reopen() {
     git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed"]);
     git(&seed, &["push", "-q", remote.to_str().unwrap(), "main"]);
 
-    let fake = Arc::new(Mutex::new(Fake { requirements: "p==1.0.0\n".into(), ..Default::default() }));
+    let fake = Arc::new(Mutex::new(Fake { requirements: "p==1.0.0\n".into(), remote: remote.clone(), ..Default::default() }));
     let server = fake.clone();
     let (mut gh, finish) = mock_with(move |request| server.lock().unwrap().answer(request));
     gh.git = Some(format!("file://{}", dir.path().display()));
@@ -145,7 +166,7 @@ async fn find_propose_review_merge_rescan_close_and_reopen() {
         "--auth-mode",
         "app",
         "--auto-merge",
-        "false",
+        "true",
         "--fix-reviewers",
         "dennislee928",
         "--tracker-repo",
@@ -194,19 +215,32 @@ async fn find_propose_review_merge_rescan_close_and_reopen() {
         assert!(!closes_an_issue(text), "{text}");
     }
 
-    // 4: before the review nothing is merged and the issue stays open.
-    app.verify().await.unwrap();
-    assert_eq!(issue(&fake)["state"], "open");
+    // Nothing changed since, so the issue is not written again.
+    let writes = |fake: &Arc<Mutex<Fake>>| fake.lock().unwrap().patches;
+    let before = writes(&fake);
+    app.tickets().await.unwrap();
+    assert_eq!(writes(&fake), before, "an unchanged issue was rewritten");
 
-    // The reviewer merges. Only the new scan of the default branch closes the issue.
-    git(&remote, &["update-ref", "refs/heads/main", &format!("refs/heads/{branch}")]);
-    {
-        let mut f = fake.lock().unwrap();
-        f.requirements = "p==1.0.1\n".into();
-        let pr = f.pr.as_mut().unwrap();
-        (pr["state"], pr["merged"]) = (json!("closed"), json!(true));
-        assert_eq!(f.issues[0]["state"], "open", "a merge alone must not close the issue");
+    // 4: no merge without a review, or with one of an older head.
+    let head = pr["head"]["sha"].as_str().unwrap().to_string();
+    let review = |sha: &str| json!({"user": {"login": "dennislee928"}, "state": "APPROVED", "commit_id": sha});
+    let merged = |fake: &Arc<Mutex<Fake>>| fake.lock().unwrap().pr.as_ref().unwrap()["merged"] == true;
+    for reviews in [vec![], vec![review("0000000")]] {
+        fake.lock().unwrap().reviews = reviews;
+        app.verify().await.unwrap();
+        assert!(!merged(&fake), "merged without an approval of the head");
+        assert_eq!(issue(&fake)["state"], "open");
     }
+    fake.lock().unwrap().reviews = vec![review(&head)];
+    app.verify().await.unwrap();
+    assert!(merged(&fake));
+
+    // Only a new scan of the default branch closes the issue: not the merge,
+    // and not a verify run that still finds the old pin.
+    assert_eq!(issue(&fake)["state"], "open", "a merge alone must not close the issue");
+    app.verify().await.unwrap();
+    assert_eq!(issue(&fake)["state"], "open", "closed although the old pin is still there");
+    fake.lock().unwrap().requirements = "p==1.0.1\n".into();
     app.verify().await.unwrap();
     assert_eq!(issue(&fake)["state"], "closed");
 
@@ -217,7 +251,9 @@ async fn find_propose_review_merge_rescan_close_and_reopen() {
     assert_eq!(issue(&fake)["state"], "open");
 
     let requests = finish();
-    assert!(!requests.iter().any(|r| r.contains("/merge ") || r.contains("/graphql ")), "the bot never merges or approves");
+    assert_eq!(requests.iter().filter(|r| r.starts_with("PUT /repos/o/r/pulls/100/merge ")).count(), 1);
+    assert!(requests.iter().any(|r| r.starts_with("GET /repos/o/r/pulls?head=o:vuln-sentinel%2Fsecurity-fixes&state=open ")));
+    assert!(!requests.iter().any(|r| r.contains("/graphql ")));
     assert!(!requests.iter().any(|r| r.starts_with("POST /repos/o/r/pulls/100/reviews")));
     assert_eq!(fake.lock().unwrap().issues.iter().filter(|i| i["repo"] == "o/ops").count(), 1, "one rolling tracker");
 }

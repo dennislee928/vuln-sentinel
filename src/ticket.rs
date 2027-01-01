@@ -385,6 +385,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_close_is_tried_again_and_not_archived() {
+        let mut gone = t("a", "HIGH", Some("1.0.1"), Status::Resolved);
+        gone.issue = Some(IssueRef { repo: "me/a".into(), number: 7, url: String::new(), body_hash: 0, open: true });
+        gone.day = "2026-10-01".into();
+        let repo = gone.finding.repo.clone();
+        let mut state = State::default();
+        state.findings.insert(gone.finding.key(), gone);
+        state.days.entry("2026-10-01".into()).or_default().repos_scanned = 1;
+        let cfg = TicketCfg { dry_run: false, max_new: 5, tracker_repo: None, tracker_branch: "main".into(), report_dir: "reports".into() };
+        use crate::github::tests::{json_response, mock};
+        let refused = "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
+        let (gh, finish) = mock(vec![refused, json_response("{}", ""), json_response("{}", "")]);
+        let repos = HashSet::from([repo]);
+        assert_eq!(sync(&gh, &mut state, &repos, &cfg).await.unwrap().closed, 0);
+        assert!(crate::archive::archivable(&state).is_empty(), "the issue is still open");
+        assert_eq!(sync(&gh, &mut state, &repos, &cfg).await.unwrap().closed, 1);
+        assert_eq!(crate::archive::archivable(&state), ["2026-10-01"]);
+        assert_eq!(finish().iter().filter(|r| r.starts_with("PATCH ")).count(), 2);
+    }
+
+    #[tokio::test]
     async fn one_tracker_issue_and_only_on_change() {
         use crate::github::tests::{json_response, mock};
         let mut state = State::default();

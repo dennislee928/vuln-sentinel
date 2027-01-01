@@ -125,10 +125,14 @@ pub fn metrics_md(m: &Metrics) -> String {
 /// Days that are complete: scanned, not yet archived, nothing unresolved.
 /// The current day is only archived once its scan has run.
 pub fn archivable(state: &State) -> Vec<String> {
+    let unresolved: BTreeSet<String> = state.unresolved().map(|t| t.group()).collect();
+    // An issue with nothing left to report that is still open was not closed yet.
+    // Archiving would forget it, and the close would never be tried again.
+    let unclosed = |t: &crate::state::Tracked| t.issue.as_ref().is_some_and(|i| i.open) && !unresolved.contains(&t.group());
     state
         .days
         .iter()
-        .filter(|(d, day)| !day.archived && day.repos_scanned > 0 && state.for_day(d).all(|t| t.status == Status::Resolved))
+        .filter(|(d, day)| !day.archived && day.repos_scanned > 0 && state.for_day(d).all(|t| t.status == Status::Resolved && !unclosed(t)))
         .map(|(d, _)| d.clone())
         .collect()
 }
