@@ -22,18 +22,21 @@ pub struct ScanResult {
     pub errors: Vec<String>,
     /// (repository, file, why)
     pub unread: Vec<(String, String, String)>,
+    /// (repository, file) of every dependency file that was read.
+    pub read: HashSet<(String, String)>,
     pub findings: Vec<Finding>,
 }
 
 /// Dependencies of one repository, and what could not be read. Nothing of an
-/// `incomplete` repository may be marked resolved; of an `unread` file, nothing
-/// recorded for that file.
+/// `incomplete` repository may be marked resolved. While a file is `unread`, it
+/// may be another one under a new name, so only findings of `read` files may be.
 #[derive(Debug, Default)]
 pub struct RepoDeps {
     pub deps: Vec<Dep>,
     pub incomplete: Vec<String>,
     /// (file, why)
     pub unread: Vec<(String, String)>,
+    pub read: Vec<String>,
 }
 
 /// List dependency files on the default branch and parse them.
@@ -65,8 +68,17 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
     for p in paths {
         match gh.raw_file(&repo.full_name, &p, &repo.default_branch).await? {
             Some(content) => match lockfiles::parse(&p, &content) {
-                Ok(deps) => out.deps.extend(deps),
-                Err(_) => out.unread.push((p, "cannot be parsed".into())),
+                Ok(deps) => {
+                    for why in lockfiles::skipped(&p, &content) {
+                        tracing::warn!("scan: {}: {p} {why}", repo.full_name);
+                    }
+                    out.deps.extend(deps);
+                    out.read.push(p);
+                }
+                Err(e) => {
+                    let why = e.to_string().lines().next().unwrap_or_default().to_string();
+                    out.unread.push((p, format!("cannot be parsed: {why}")));
+                }
             },
             None => out.unread.push((p, "cannot be read".into())),
         }
@@ -86,7 +98,8 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
     let mut all: Vec<(String, Dep)> = Vec::new();
     for (name, r) in per_repo {
         match r {
-            Ok(RepoDeps { deps, incomplete, unread }) => {
+            Ok(RepoDeps { deps, incomplete, unread, read }) => {
+                res.read.extend(read.into_iter().map(|file| (name.clone(), file)));
                 res.unread.extend(unread.into_iter().map(|(file, why)| (name.clone(), file, why)));
                 // "name: reason" keeps the repository out of the resolved set.
                 res.errors.extend(incomplete.into_iter().map(|why| format!("{name}: {why}")));
@@ -140,7 +153,8 @@ mod tests {
         let (gh, finish) = mock(vec![blobs(&paths, false), good.clone(), json_response("{not json", "")]);
         let r = repo_deps(&gh, &repo()).await.unwrap();
         assert_eq!(r.deps.len(), 1);
-        assert_eq!(r.unread, [("b/package-lock.json".to_string(), "cannot be parsed".to_string())]);
+        assert_eq!(r.unread.len(), 1);
+        assert!(r.unread[0].0 == "b/package-lock.json" && r.unread[0].1.starts_with("cannot be parsed"), "{:?}", r.unread);
         finish();
 
         let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();

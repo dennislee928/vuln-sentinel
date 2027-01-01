@@ -295,12 +295,15 @@ impl App {
             tracing::warn!("scan error: {e}");
         }
         for (repo, file, why) in &res.unread {
-            tracing::warn!("scan: {repo}: {file} {why}; its findings are kept open");
+            tracing::warn!("scan: {repo}: {file} {why}; findings of files not read are kept open");
         }
-        // Findings of a file that could not be read count as still present.
+        // With a file unread, a finding whose path was not read may only have
+        // moved there, so it counts as still present.
         let mut findings = res.findings.clone();
         let kept = self.state.unresolved().map(|t| &t.finding);
-        findings.extend(kept.filter(|f| res.unread.iter().any(|(repo, file, _)| *repo == f.repo && *file == f.file)).cloned());
+        let partly: HashSet<&str> = res.unread.iter().map(|(repo, _, _)| repo.as_str()).collect();
+        findings
+            .extend(kept.filter(|f| partly.contains(f.repo.as_str()) && !res.read.contains(&(f.repo.clone(), f.file.clone()))).cloned());
         let failed: HashSet<&str> = res.errors.iter().filter_map(|e| e.split(':').next()).collect();
         let scanned: HashSet<String> =
             list.iter().map(|r| r.full_name.clone()).filter(|n| !failed.contains(n.as_str()) && !failed.contains("osv match")).collect();
@@ -609,6 +612,45 @@ mod cli_tests {
             assert_eq!(app.state.unresolved().count(), unresolved);
         }
         finish();
+    }
+
+    #[tokio::test]
+    async fn a_renamed_file_that_cannot_be_read_stays_open() {
+        use crate::github::tests::{json_response, mock};
+        let tree = |paths: &[String]| {
+            let blobs: Vec<_> = paths.iter().map(|p| serde_json::json!({"type": "blob", "path": p})).collect();
+            json_response(&serde_json::json!({"tree": blobs}).to_string(), "")
+        };
+        let file = |text: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:4d\nsize 1\n";
+        // Moved and unreadable; then moved past the file limit; then truly gone.
+        let moved = vec![tree(&["sub/yarn.lock".into()]), file(pointer)];
+        let mut many: Vec<String> = (0..60).map(|i| format!("{i}/package-lock.json")).collect();
+        many.push("z/yarn.lock".into());
+        let mut capped = vec![tree(&many)];
+        capped.extend(std::iter::repeat_n(file("{}"), 60));
+        let gone = vec![tree(&[])];
+        for (responses, unresolved) in [(moved, 1), (capped, 1), (gone, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gh, finish) = mock(responses);
+            let mut app = app(dir.path(), &["scan"], gh);
+            app.repos = Some(vec![repos::Repo {
+                full_name: "o/r".into(),
+                default_branch: "main".into(),
+                archived: false,
+                fork: false,
+                private: false,
+                has_issues: true,
+                can_push: None,
+            }]);
+            let mut open = tracked("o/r");
+            open.status = state::Status::Open;
+            open.finding.file = "yarn.lock".into();
+            app.state.findings.insert(open.finding.key(), open);
+            app.scan(None).await.unwrap();
+            assert_eq!(app.state.unresolved().count(), unresolved);
+            finish();
+        }
     }
 
     #[tokio::test]
