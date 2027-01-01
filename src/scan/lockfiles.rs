@@ -67,7 +67,17 @@ fn recognise(kind: &str, content: &str) -> Result<()> {
     let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t', '#']);
     let known = match kind {
         "yarn" => lines.filter(|l| top(l)).all(|l| l.ends_with(':')),
-        "pnpm" => lines.any(|l| l.starts_with("lockfileVersion:")),
+        "pnpm" => {
+            // Even a project without dependencies has more than the version line;
+            // a file holding only that may be truncated.
+            let sections =
+                ["importers:", "packages:", "snapshots:", "specifiers:", "dependencies:", "devDependencies:", "optionalDependencies:"];
+            let versioned = lines.clone().any(|l| l.starts_with("lockfileVersion:"));
+            if versioned && !lines.any(|l| sections.iter().any(|s| l.starts_with(s))) {
+                bail!("pnpm lockfile without any section: truncated, or no dependencies");
+            }
+            versioned
+        }
         "go" => lines.any(|l| l.starts_with("module ") || l.starts_with("module\t")),
         "bundler" => lines.any(|l| matches!(l, "GEM" | "GIT" | "PATH" | "PLUGIN SOURCE" | "PLATFORMS" | "DEPENDENCIES")),
         "pub" => lines.any(|l| l.starts_with("packages:") || l.starts_with("sdks:")),
@@ -84,12 +94,39 @@ fn recognise(kind: &str, content: &str) -> Result<()> {
 fn requirement_lines(content: &str) -> Result<bool> {
     let line =
         regex::Regex::new(r"^(-|\.|/|\$\{|[a-z][a-z0-9+.-]*://|[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\]\s*)?($|[<>=!~;@(,\\#]|--))")?;
+    Ok(logical_lines(content).all(|(_, l)| line.is_match(l) || unpinned(l).is_some()))
+}
+
+/// Lines that start a requirement: not blank, a comment or a `\` continuation.
+fn logical_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut continued = false;
-    Ok(content.lines().map(str::trim).all(|l| {
+    content.lines().map(str::trim).enumerate().filter_map(move |(i, l)| {
         let skip = continued || l.is_empty() || l.starts_with('#');
         continued = l.ends_with('\\');
-        skip || line.is_match(l)
-    }))
+        (!skip).then_some((i + 1, l))
+    })
+}
+
+/// A line that names no package version: a path without a leading `./`, or a
+/// placeholder of a project template.
+fn unpinned(line: &str) -> Option<&'static str> {
+    if ["{{", "{%", "{#", "<%"].iter().any(|p| line.starts_with(p)) {
+        return Some("template placeholder");
+    }
+    let first = line.split_whitespace().next()?;
+    let drive = first.len() > 2 && first.as_bytes()[0].is_ascii_alphabetic() && matches!(&first[1..3], ":\\" | ":/");
+    let relative = first.split_once(['/', '\\']).is_some_and(|(dir, rest)| {
+        !dir.is_empty() && !rest.is_empty() && dir.chars().all(|c| c.is_ascii_alphanumeric() || "._~-".contains(c))
+    });
+    (drive || relative).then_some("local path")
+}
+
+/// The lines of a dependency file that are left out, and why.
+pub fn skipped(path: &str, content: &str) -> Vec<String> {
+    if kind(path) != Some("requirements") {
+        return vec![];
+    }
+    logical_lines(content.trim_start_matches('\u{feff}')).filter_map(|(n, l)| Some(format!("line {n} skipped: {}", unpinned(l)?))).collect()
 }
 
 fn toml_packages(content: &str, registry_only: bool) -> Result<Vec<(String, String)>> {
@@ -400,6 +437,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     }
 
     #[test]
+    fn a_pnpm_lockfile_of_only_its_header_is_an_error() {
+        for content in ["lockfileVersion: '9.0'\n", "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n"] {
+            assert!(parse("pnpm-lock.yaml", content).is_err(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn requirement_lines_that_name_no_version_are_skipped_not_fatal() {
+        let c =
+            "libs/local-pkg\ndownloads/x.tar.gz\nlibs\\pkg\nC:\\Program Files\\x.whl\n{{ cookiecutter.extra }}\n{% if x %}\nattrs==1.0.0\n";
+        assert_eq!(names("requirements.txt", c), vec!["attrs@1.0.0"]);
+        let why = skipped("requirements.txt", c);
+        assert_eq!(why.len(), 6, "{why:?}");
+        assert_eq!((why[0].as_str(), why[4].as_str()), ("line 1 skipped: local path", "line 5 skipped: template placeholder"));
+        for content in ["<html>\n</html>\n", "{\"message\": \"Not Found\"}\n", "rate limit exceeded\n"] {
+            assert!(parse("requirements.txt", content).is_err(), "{content:?}");
+        }
+    }
+
+    #[test]
     fn empty_but_valid_files_are_not_errors() {
         for (path, content) in [
             ("requirements.txt", ""),
@@ -407,7 +464,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             ("requirements.txt", "\u{feff}requests>=2 \\\n    --hash=sha256:ab\ngit+https://example.com/x.git\n./pkg\nattrs\n"),
             ("yarn.lock", ""),
             ("yarn.lock", "# yarn lockfile v1\n"),
-            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n"),
             ("go.mod", "module x\n\ngo 1.22\n"),
             ("Gemfile.lock", "GEM\n  specs:\n\nPLATFORMS\n  ruby\n"),
             ("pubspec.lock", "packages: {}\nsdks:\n  dart: any\n"),
