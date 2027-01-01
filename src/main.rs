@@ -124,6 +124,9 @@ pub struct Opts {
     /// Restrict fixes to these package names; scanning still reports all findings.
     #[arg(long, value_delimiter = ',', global = true)]
     fix_packages: Vec<String>,
+    /// Close a fix PR that a person opened on the fix branch and replace it. Off by default.
+    #[arg(long, global = true)]
+    close_legacy_prs: bool,
     /// Maximum repositories to open fix PRs in per run.
     #[arg(long, default_value_t = 40, global = true)]
     max_fix_repos: usize,
@@ -342,6 +345,7 @@ impl App {
                 std::env::var("RUNNER_TEMP").map(|t| PathBuf::from(t).join("vuln-sentinel")).unwrap_or_else(|_| PathBuf::from(".vs-work"))
             }),
             branch: self.opts.fix_branch.clone(),
+            close_legacy_prs: self.opts.close_legacy_prs,
             bot_authored_only: std::env::var("VS_AUTH_MODE").as_deref() == Ok("app"),
         }
     }
