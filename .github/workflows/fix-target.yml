@@ -58,18 +58,12 @@ jobs:
           echo "name=${TARGET##*/}" >> "$GITHUB_OUTPUT"
           echo "owner=${TARGET%%/*}" >> "$GITHUB_OUTPUT"
       - run: cargo build --release --locked
-      - name: Restore state from the last successful fix run
+      - name: Restore the signed state of the last run that published this target
         if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -uo pipefail
-          for id in $(gh run list -R "$GITHUB_REPOSITORY" -w fix-bot.yml -s completed -L 30 --json databaseId -q '.[].databaseId'); do
-            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n "fix-bot-state-${{ steps.target.outputs.owner }}-${{ steps.target.outputs.name }}" -D state 2>/dev/null; then
-              echo "restored state from run $id"; exit 0
-            fi
-          done
-          echo "no previous state; starting fresh"
+          VS_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+        run: scripts/restore-state.sh
       - name: Generate App token scoped to the target
         id: bot
         uses: actions/create-github-app-token@v2
@@ -172,6 +166,7 @@ jobs:
         with:
           name: fix-prepared-${{ needs.prepare.outputs.owner }}-${{ needs.prepare.outputs.name }}
       - name: Unpack state, unchanged since the prepare job
+        id: unpack
         env:
           SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
@@ -222,13 +217,23 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -f state/findings.json ]]; then python3 scripts/check-rollout.py fix; else echo "no state written"; fi
+      # The next run accepts only what is signed here.
+      - name: Sign the state
+        id: sign
+        if: always() && steps.unpack.outcome == 'success'
+        env:
+          VS_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+        run: target/release/vuln-sentinel state-sign --repos "$TARGET" --run-id "$GITHUB_RUN_ID"
       # overwrite: the build job must not be able to claim these names first.
-      - uses: actions/upload-artifact@v4
-        if: always()
+      # restore-state.sh finds the last publishing run by this step's name.
+      - name: Upload the signed state
+        if: always() && steps.sign.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
           name: fix-bot-state-${{ needs.prepare.outputs.owner }}-${{ needs.prepare.outputs.name }}
-          path: state/findings.json
-          if-no-files-found: ignore
+          path: |
+            state/findings.json
+            state/findings.sig
           overwrite: true
       - uses: actions/upload-artifact@v4
         if: always()
