@@ -168,8 +168,9 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
     let mut cmd = Command::new(prog);
     cmd.env_clear().envs(INHERITED_ENV.iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
     if prog == "git" {
-        // A fixer may have written hooks or settings into the clone.
-        cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "http.sslVerify=true"]);
+        // A fixer may have written hooks or settings into the clone. No credential
+        // helper: git erases a stored login when a server rejects a request.
+        cmd.args(["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "http.sslVerify=true"]);
     }
     let fut = cmd
         .args(args)
@@ -1159,6 +1160,8 @@ mod tests {
         std::process::Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
         let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"];
         sh(dir.path(), "git", &commit).await.unwrap();
+        let helpers = sh(dir.path(), "git", &["config", "--get-all", "credential.helper"]).await.unwrap();
+        assert_eq!(helpers.lines().last(), Some(""), "{helpers}");
 
         let auth = git_auth("ghs_token");
         assert!(auth.iter().all(|(_, v)| !v.contains("ghs_token")));
