@@ -296,6 +296,18 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_pnpm_finding_with_braces_becomes_the_clean_one() {
+        let mut s = State::default();
+        let now = Utc::now();
+        let scanned: HashSet<String> = ["me/a".to_string()].into();
+        let mangled = Finding { version: "1.0.0': {}".into(), ..f("me/a", "x") };
+        s.reconcile(&[mangled], &scanned, "2026-10-01", now);
+        let r = s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-28", now);
+        assert_eq!(r, Reconciled::default());
+        assert_eq!(s.findings.values().map(|t| t.finding.version.as_str()).collect::<Vec<_>>(), ["1.0.0"]);
+    }
+
+    #[test]
     fn lifecycle() {
         let mut s = State::default();
         let now = Utc::now();

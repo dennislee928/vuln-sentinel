@@ -1,6 +1,6 @@
 //! Dependency extraction from lockfiles and pinned manifests.
 use crate::model::Dep;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::Value;
 
 /// Returns the parser ecosystem for a path, if we understand that file.
@@ -30,6 +30,8 @@ pub fn kind(path: &str) -> Option<&'static str> {
 /// empty list: an empty list would close every finding recorded for it.
 pub fn parse(path: &str, content: &str) -> Result<Vec<Dep>> {
     let Some(k) = kind(path) else { return Ok(vec![]) };
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    recognise(k, content)?;
     let raw: Vec<(&str, String, String)> = match k {
         "cargo" => toml_packages(content, true)?.into_iter().map(|(n, v)| ("crates.io", n, v)).collect(),
         "poetry" | "uv" => toml_packages(content, false)?.into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
@@ -52,6 +54,42 @@ pub fn parse(path: &str, content: &str) -> Result<Vec<Dep>> {
     deps.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     deps.dedup();
     Ok(deps)
+}
+
+/// Refuse content that is not what the file name says: the line-based parsers
+/// would read it as zero packages. A valid file without packages passes.
+fn recognise(kind: &str, content: &str) -> Result<()> {
+    // UTF-16 arrives as NUL or replacement characters; a Git LFS pointer holds no packages.
+    if content.contains(['\0', '\u{fffd}']) || content.starts_with("version https://git-lfs.github.com/spec/") {
+        bail!("not a UTF-8 text lockfile");
+    }
+    let mut lines = content.lines().map(str::trim_end);
+    let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t', '#']);
+    let known = match kind {
+        "yarn" => lines.filter(|l| top(l)).all(|l| l.ends_with(':')),
+        "pnpm" => lines.any(|l| l.starts_with("lockfileVersion:")),
+        "go" => lines.any(|l| l.starts_with("module ") || l.starts_with("module\t")),
+        "bundler" => lines.any(|l| matches!(l, "GEM" | "GIT" | "PATH" | "PLUGIN SOURCE" | "PLATFORMS" | "DEPENDENCIES")),
+        "pub" => lines.any(|l| l.starts_with("packages:") || l.starts_with("sdks:")),
+        "requirements" => requirement_lines(content)?,
+        _ => true,
+    };
+    if !known {
+        bail!("not a recognised {kind} file");
+    }
+    Ok(())
+}
+
+/// Whether every line is an option, a URL, a path or starts like a requirement.
+fn requirement_lines(content: &str) -> Result<bool> {
+    let line =
+        regex::Regex::new(r"^(-|\.|/|\$\{|[a-z][a-z0-9+.-]*://|[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\]\s*)?($|[<>=!~;@(,\\#]|--))")?;
+    let mut continued = false;
+    Ok(content.lines().map(str::trim).all(|l| {
+        let skip = continued || l.is_empty() || l.starts_with('#');
+        continued = l.ends_with('\\');
+        skip || line.is_match(l)
+    }))
 }
 
 fn toml_packages(content: &str, registry_only: bool) -> Result<Vec<(String, String)>> {
@@ -333,7 +371,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn pnpm_versions() {
         let c = "lockfileVersion: '9.0'\n\npackages:\n\n  '@types/node@20.1.0':\n    resolution: {}\n\n  lodash@4.17.20:\n    resolution: {}\n\nsnapshots:\n\n  react-dom@18.2.0(react@18.2.0):\n    dependencies: {}\n";
         assert_eq!(names("pnpm-lock.yaml", c), vec!["@types/node@20.1.0", "lodash@4.17.20", "react-dom@18.2.0"]);
-        let v5 = "packages:\n  /lodash/4.17.20:\n    resolution: {}\n  /@scope/pkg/1.0.0_react@18:\n    dev: false\n";
+        let v5 = "lockfileVersion: 5.4\npackages:\n  /lodash/4.17.20:\n    resolution: {}\n  /@scope/pkg/1.0.0_react@18:\n    dev: false\n";
         assert_eq!(names("pnpm-lock.yaml", v5), vec!["@scope/pkg@1.0.0", "lodash@4.17.20"]);
     }
 
@@ -345,8 +383,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     }
 
     #[test]
+    fn unrecognised_line_based_files_are_errors() {
+        let lfs = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a\nsize 12345\n";
+        let utf16 = "\u{fffd}\u{fffd}f\0l\0a\0s\0k\0";
+        for path in ["yarn.lock", "pnpm-lock.yaml", "go.mod", "requirements.txt", "Gemfile.lock", "pubspec.lock"] {
+            for content in [lfs, utf16, "<html><body>rate limited</body></html>", "<<<<<<< HEAD\n"] {
+                assert!(parse(path, content).is_err(), "{path}: {content:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_good_header_does_not_excuse_unreadable_bytes() {
+        assert!(parse("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\0p\0a\0c\0k\0\n").is_err());
+        assert!(parse("go.mod", "module x\nrequire \u{fffd}\u{fffd}\n").is_err());
+    }
+
+    #[test]
+    fn empty_but_valid_files_are_not_errors() {
+        for (path, content) in [
+            ("requirements.txt", ""),
+            ("requirements.txt", "# none yet\n-r base.txt\n"),
+            ("requirements.txt", "\u{feff}requests>=2 \\\n    --hash=sha256:ab\ngit+https://example.com/x.git\n./pkg\nattrs\n"),
+            ("yarn.lock", ""),
+            ("yarn.lock", "# yarn lockfile v1\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ("go.mod", "module x\n\ngo 1.22\n"),
+            ("Gemfile.lock", "GEM\n  specs:\n\nPLATFORMS\n  ruby\n"),
+            ("pubspec.lock", "packages: {}\nsdks:\n  dart: any\n"),
+        ] {
+            assert_eq!(parse(path, content).unwrap(), vec![], "{path}: {content:?}");
+        }
+    }
+
+    #[test]
     fn pnpm_snapshot_keys_with_empty_maps() {
-        let c = "snapshots:\n\n  '@xmldom/xmldom@0.9.10': {}\n\n  lodash@4.17.20: {}\n";
+        let c = "lockfileVersion: '9.0'\nsnapshots:\n\n  '@xmldom/xmldom@0.9.10': {}\n\n  lodash@4.17.20: {}\n";
         assert_eq!(names("pnpm-lock.yaml", c), vec!["@xmldom/xmldom@0.9.10", "lodash@4.17.20"]);
     }
 

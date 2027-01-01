@@ -20,27 +20,39 @@ pub struct ScanResult {
     pub repos_with_lockfiles: usize,
     pub dependencies: usize,
     pub errors: Vec<String>,
+    /// (repository, file, why)
+    pub unread: Vec<(String, String, String)>,
     pub findings: Vec<Finding>,
 }
 
-/// Dependencies of one repository, and why the list may be incomplete. Findings
-/// of an incompletely read repository must not be marked resolved.
+/// Dependencies of one repository, and what could not be read. Nothing of an
+/// `incomplete` repository may be marked resolved; of an `unread` file, nothing
+/// recorded for that file.
 #[derive(Debug, Default)]
 pub struct RepoDeps {
     pub deps: Vec<Dep>,
     pub incomplete: Vec<String>,
+    /// (file, why)
+    pub unread: Vec<(String, String)>,
 }
 
 /// List dependency files on the default branch and parse them.
 pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
-    let tree: Option<Value> =
-        gh.get_opt(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, crate::github::encode_ref(&repo.default_branch))).await?;
     let mut out = RepoDeps::default();
-    let Some(tree) = tree else { return Ok(out) }; // empty repository
+    let listing = gh
+        .get::<Value>(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, crate::github::encode_ref(&repo.default_branch)))
+        .await;
+    let tree = match listing {
+        Ok(tree) => tree,
+        // 409 is GitHub's answer for a repository without commits. A 404 is not: the
+        // branch may be renamed or access lost.
+        Err(e) if e.to_string().contains("HTTP 409") => return Ok(out),
+        Err(e) => return Err(e),
+    };
     if tree["truncated"] == true {
         out.incomplete.push("GitHub truncated the file tree".into());
     }
-    let paths: Vec<String> = tree["tree"]
+    let mut paths: Vec<String> = tree["tree"]
         .as_array()
         .into_iter()
         .flatten()
@@ -49,16 +61,16 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
         .filter(|p| lockfiles::kind(p).is_some())
         .map(str::to_string)
         .collect();
-    if paths.len() > MAX_LOCKFILES_PER_REPO {
-        out.incomplete.push(format!("more than {MAX_LOCKFILES_PER_REPO} dependency files"));
+    for p in paths.split_off(paths.len().min(MAX_LOCKFILES_PER_REPO)) {
+        out.unread.push((p, format!("over the limit of {MAX_LOCKFILES_PER_REPO} dependency files")));
     }
-    for p in paths.into_iter().take(MAX_LOCKFILES_PER_REPO) {
+    for p in paths {
         match gh.raw_file(&repo.full_name, &p, &repo.default_branch).await? {
             Some(content) => match lockfiles::parse(&p, &content) {
                 Ok(deps) => out.deps.extend(deps),
-                Err(_) => out.incomplete.push(format!("cannot parse {p}")),
+                Err(_) => out.unread.push((p, "cannot be parsed".into())),
             },
-            None => out.incomplete.push(format!("cannot read {p}")),
+            None => out.unread.push((p, "cannot be read".into())),
         }
     }
     Ok(out)
@@ -76,7 +88,8 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
     let mut all: Vec<(String, Dep)> = Vec::new();
     for (name, r) in per_repo {
         match r {
-            Ok(RepoDeps { deps, incomplete }) => {
+            Ok(RepoDeps { deps, incomplete, unread }) => {
+                res.unread.extend(unread.into_iter().map(|(file, why)| (name.clone(), file, why)));
                 // "name: reason" keeps the repository out of the resolved set.
                 res.errors.extend(incomplete.into_iter().map(|why| format!("{name}: {why}")));
                 if !deps.is_empty() {
@@ -129,14 +142,25 @@ mod tests {
         let (gh, finish) = mock(vec![blobs(&paths, false), good.clone(), json_response("{not json", "")]);
         let r = repo_deps(&gh, &repo()).await.unwrap();
         assert_eq!(r.deps.len(), 1);
-        assert_eq!(r.incomplete, ["cannot parse b/package-lock.json"]);
+        assert_eq!(r.unread, [("b/package-lock.json".to_string(), "cannot be parsed".to_string())]);
+        finish();
+
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
+        let (gh, finish) = mock(vec![blobs(&paths, false), good.clone(), missing.clone()]);
+        assert_eq!(repo_deps(&gh, &repo()).await.unwrap().unread, [("b/package-lock.json".to_string(), "cannot be read".to_string())]);
+        finish();
+
+        // A missing tree is not an empty repository; a repository without commits is.
+        let (gh, finish) = mock(vec![missing.clone(), missing.replace("404 Not Found", "409 Conflict")]);
+        assert!(repo_deps(&gh, &repo()).await.is_err());
+        assert!(repo_deps(&gh, &repo()).await.unwrap().incomplete.is_empty());
         finish();
 
         let many: Vec<String> = (0..=MAX_LOCKFILES_PER_REPO).map(|i| format!("{i}/package-lock.json")).collect();
         let mut responses = vec![blobs(&many, false)];
         responses.extend(std::iter::repeat_n(good, MAX_LOCKFILES_PER_REPO));
         let (gh, finish) = mock(responses);
-        assert_eq!(repo_deps(&gh, &repo()).await.unwrap().incomplete.len(), 1);
+        assert_eq!(repo_deps(&gh, &repo()).await.unwrap().unread.len(), 1);
         finish();
     }
 }
