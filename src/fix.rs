@@ -3,7 +3,8 @@
 //! asked to, after the required reviewers approved the current head and CI is
 //! green. It never changes repository settings.
 use crate::github::GitHub;
-use crate::model::cmp_versions;
+use crate::identity::BOT_LOGIN;
+use crate::model::{cmp_versions, Finding};
 use crate::repos::Repo;
 use crate::scan::lockfiles;
 use crate::state::{PrRef, State, Status, Tracked};
@@ -47,10 +48,15 @@ pub struct FixStats {
     pub prs_opened: usize,
     pub prs_updated: usize,
     pub merged: usize,
+    /// Repositories where something the owner relies on failed (approval rule,
+    /// review request, push). The command exits non-zero.
+    pub errors: usize,
 }
 
 struct Group {
     key: String,
+    /// Installed compatibility line; a group never leaves it.
+    line: String,
     ecosystem: String,
     package: String,
     target: String,
@@ -58,6 +64,51 @@ struct Group {
     files: BTreeMap<String, Vec<String>>,
     vulns: usize,
     severity: &'static str,
+}
+
+/// Git identity of fix commits made by the App (the bot account's public id).
+const BOT_EMAIL: &str = "358770742+vuln-sentinel-fix-bot[bot]@users.noreply.github.com";
+
+/// Author and committer of fix commits: the App itself in App mode.
+fn commit_identity(app: bool) -> (&'static str, &'static str) {
+    if app {
+        (BOT_LOGIN, BOT_EMAIL)
+    } else {
+        ("vuln-sentinel[bot]", "41898282+github-actions[bot]@users.noreply.github.com")
+    }
+}
+
+const MAJOR_NOTE: &str = "Needs a major upgrade";
+
+/// Versions in the same line are meant to be compatible: the major version, and
+/// for npm and crates.io before 1.0 the minor version too.
+fn compat_line(ecosystem: &str, version: &str) -> String {
+    let mut parts = version.trim().trim_start_matches(['v', 'V', '=']).split(['.', '-', '+']);
+    let major = parts.next().unwrap_or_default();
+    match parts.next() {
+        Some(minor) if major == "0" && matches!(ecosystem, "npm" | "crates.io") => format!("0.{minor}"),
+        _ => major.to_string(),
+    }
+}
+
+fn needs_major(f: &Finding) -> bool {
+    f.fixed.as_ref().is_some_and(|fixed| compat_line(&f.ecosystem, fixed) != compat_line(&f.ecosystem, &f.version))
+}
+
+/// Whether a finding is one that the bump of `line` removes.
+fn in_line(f: &Finding, line: &str) -> bool {
+    f.fixed.is_some() && !needs_major(f) && compat_line(&f.ecosystem, &f.version) == line
+}
+
+/// The compatibility lines of `package` present in a lockfile.
+fn lines_in(root: &Path, file: &str, g: &Group) -> BTreeSet<String> {
+    let Ok(c) = std::fs::read_to_string(root.join(file)) else { return BTreeSet::new() };
+    lockfiles::parse(file, &c)
+        .unwrap_or_default()
+        .iter()
+        .filter(|d| d.name.eq_ignore_ascii_case(&g.package))
+        .map(|d| compat_line(&g.ecosystem, &d.version))
+        .collect()
 }
 
 /// The only variables a subprocess inherits. Fixers run code that the target
@@ -153,7 +204,9 @@ fn redact(s: &str) -> String {
 
 /// Set `name` to `^target` in package.json: as a direct dependency if it is one,
 /// otherwise via the package manager's override mechanism.
-fn edit_package_json(path: &Path, name: &str, target: &str, override_key: &[&str]) -> Result<()> {
+/// `line` is set when the lockfile holds several lines of the package: an
+/// override must then be limited to one of them.
+fn edit_package_json(path: &Path, name: &str, target: &str, line: Option<&str>, override_key: &[&str]) -> Result<()> {
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let spec = format!("^{target}");
     let mut direct = false;
@@ -161,6 +214,11 @@ fn edit_package_json(path: &Path, name: &str, target: &str, override_key: &[&str
         if let Some(d) = v.get_mut(section).and_then(Value::as_object_mut) {
             if let Some(cur) = d.get_mut(name) {
                 let s = cur.as_str().unwrap_or_default();
+                let wanted = s.trim_start_matches(['^', '~', '>', '<', '=', ' ', 'v']);
+                // A direct dependency on another line stays; the copy to fix is a transitive one.
+                if wanted.starts_with(|c: char| c.is_ascii_digit()) && compat_line("npm", wanted) != compat_line("npm", target) {
+                    continue;
+                }
                 if !s.starts_with("workspace:") && !s.starts_with("file:") && !s.starts_with("link:") {
                     *cur = json!(spec);
                 }
@@ -176,7 +234,8 @@ fn edit_package_json(path: &Path, name: &str, target: &str, override_key: &[&str
             }
             node = node.get_mut(*k).expect("just inserted");
         }
-        node[name] = json!(spec);
+        let key = line.map_or_else(|| name.to_string(), |l| format!("{name}@^{l}"));
+        node[key] = json!(spec);
     }
     let original = std::fs::read_to_string(path)?;
     let indent: String = original
@@ -240,6 +299,7 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
     let path = root.join(file);
     let dir = path.parent().unwrap_or(root).to_path_buf();
     let (name, target) = (g.package.as_str(), g.target.as_str());
+    let line = (lines_in(root, file, g).len() > 1).then_some(g.line.as_str());
     match lockfiles::kind(file).unwrap_or_default() {
         "cargo" => {
             for o in old {
@@ -247,11 +307,14 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
             }
         }
         "npm" => {
-            edit_package_json(&dir.join("package.json"), name, target, &["overrides"])?;
+            edit_package_json(&dir.join("package.json"), name, target, line, &["overrides"])?;
             sh(&dir, "npm", &["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]).await?;
         }
         "yarn" => {
-            edit_package_json(&dir.join("package.json"), name, target, &["resolutions"])?;
+            if line.is_some() {
+                bail!("yarn.lock holds several major versions of {name}; a resolution would move all of them");
+            }
+            edit_package_json(&dir.join("package.json"), name, target, None, &["resolutions"])?;
             let berry = std::fs::read_to_string(&path)?.contains("__metadata:");
             if berry {
                 sh(&dir, "yarn", &["install", "--mode=update-lockfile"]).await?;
@@ -260,7 +323,7 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
             }
         }
         "pnpm" => {
-            edit_package_json(&dir.join("package.json"), name, target, &["pnpm", "overrides"])?;
+            edit_package_json(&dir.join("package.json"), name, target, line, &["pnpm", "overrides"])?;
             sh(&dir, "pnpm", &["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"]).await?;
         }
         "go" => {
@@ -323,42 +386,58 @@ fn still_vulnerable(root: &Path, file: &str, g: &Group, old: &[String]) -> bool 
     })
 }
 
-fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>, Vec<String>) {
+/// One group per package and installed line, the groups with no fixed release,
+/// and the findings (by state key) that only a major upgrade fixes.
+fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>, Vec<String>, Vec<(String, String)>) {
     let mut by: BTreeMap<String, Vec<&Tracked>> = BTreeMap::new();
-    for t in items.iter().filter(|t| t.finding.repo == repo) {
+    for t in items.iter().filter(|t| t.finding.repo == repo && t.status != Status::Resolved) {
         by.entry(t.group()).or_default().push(t);
     }
-    let mut fixable = Vec::new();
-    let mut unfixable = Vec::new();
+    // FixProposed groups are re-applied too: the fix branch is rebuilt from the default branch on every run.
+    let pending = |t: &&Tracked| (t.status == Status::Open && t.fix_attempts < max_attempts) || t.status == Status::FixProposed;
+    let (mut fixable, mut unfixable, mut majors) = (Vec::new(), Vec::new(), Vec::new());
     for (key, v) in by {
-        // FixProposed groups are re-applied too: the fix branch is rebuilt from the default branch on every run.
-        let pending = v.iter().any(|t| (t.status == Status::Open && t.fix_attempts < max_attempts) || t.status == Status::FixProposed);
-        if !pending {
+        if !v.iter().any(pending) {
             continue;
         }
-        let Some(target) = target_version(&v) else {
+        if target_version(&v).is_none() {
             unfixable.push(key);
             continue;
-        };
-        let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for t in v.iter().filter(|t| t.status != Status::Resolved) {
-            let e = files.entry(t.finding.file.clone()).or_default();
-            if !e.contains(&t.finding.version) {
-                e.push(t.finding.version.clone());
+        }
+        let mut lines: BTreeMap<String, Vec<&Tracked>> = BTreeMap::new();
+        for t in v {
+            let f = &t.finding;
+            if needs_major(f) {
+                let fixed = f.fixed.as_deref().unwrap_or_default();
+                let note = format!("{MAJOR_NOTE}: `{}` {} is only fixed in {fixed}; not applied automatically.", f.package, f.version);
+                majors.push((f.key(), note));
+            } else if f.fixed.is_some() {
+                lines.entry(compat_line(&f.ecosystem, &f.version)).or_default().push(t);
             }
         }
-        fixable.push(Group {
-            key,
-            ecosystem: v[0].finding.ecosystem.clone(),
-            package: v[0].finding.package.clone(),
-            target,
-            files,
-            vulns: v.iter().filter(|t| t.status != Status::Resolved).count(),
-            severity: top_severity(&v),
-        });
+        for (line, v) in lines {
+            let Some(target) = target_version(&v).filter(|_| v.iter().any(pending)) else { continue };
+            let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for t in &v {
+                let e = files.entry(t.finding.file.clone()).or_default();
+                if !e.contains(&t.finding.version) {
+                    e.push(t.finding.version.clone());
+                }
+            }
+            fixable.push(Group {
+                key: key.clone(),
+                line,
+                ecosystem: v[0].finding.ecosystem.clone(),
+                package: v[0].finding.package.clone(),
+                target,
+                files,
+                vulns: v.len(),
+                severity: top_severity(&v),
+            });
+        }
     }
     fixable.sort_by_key(|g| (std::cmp::Reverse(severity_rank(g.severity)), std::cmp::Reverse(g.vulns)));
-    (fixable, unfixable)
+    (fixable, unfixable, majors)
 }
 
 fn severity_rank(s: &str) -> u8 {
@@ -379,19 +458,45 @@ async fn disable_auto_merge(gh: &GitHub, pr: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn assign_review(gh: &GitHub, repo: &str, pr: &Value, cfg: &FixCfg) -> Result<()> {
+/// Ask each reviewer who has not reviewed `head` yet, and fail unless GitHub
+/// recorded the request.
+async fn assign_review(gh: &GitHub, repo: &str, pr: &Value, head: &str, cfg: &FixCfg) -> Result<()> {
     let number = pr["number"].as_u64().context("fix PR has no number")?;
     if !cfg.assignees.is_empty() {
         gh.post(&format!("/repos/{repo}/issues/{number}/assignees"), &json!({"assignees": cfg.assignees})).await?;
     }
-    let reviewers: Vec<&String> = cfg
-        .reviewers
-        .iter()
-        .filter(|login| pr["user"]["login"].as_str() != Some(login.as_str()))
-        .filter(|login| !pr["requested_reviewers"].as_array().into_iter().flatten().any(|r| r["login"].as_str() == Some(login.as_str())))
-        .collect();
-    if !reviewers.is_empty() {
-        gh.post(&format!("/repos/{repo}/pulls/{number}/requested_reviewers"), &json!({"reviewers": reviewers})).await?;
+    let named = |list: &Value, login: &str| {
+        list.as_array().into_iter().flatten().any(|r| r["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(login)))
+    };
+    let mut wanted: Vec<&String> = Vec::new();
+    for login in &cfg.reviewers {
+        if pr["user"]["login"].as_str() == Some(login.as_str()) {
+            if cfg.bot_authored_only {
+                bail!("#{number} was opened by {login}, who therefore cannot review it");
+            }
+            continue;
+        }
+        if !named(&pr["requested_reviewers"], login) {
+            wanted.push(login);
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let reviews = gh.paginate_all(&format!("/repos/{repo}/pulls/{number}/reviews?per_page=100"), None, 20).await?;
+    wanted.retain(|login| {
+        let latest = reviews.iter().rev().find(|r| r["user"]["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(login)));
+        latest.is_none_or(|r| r["commit_id"] != head)
+    });
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let after = gh
+        .post(&format!("/repos/{repo}/pulls/{number}/requested_reviewers"), &json!({"reviewers": wanted}))
+        .await
+        .with_context(|| format!("review request for #{number} failed"))?;
+    if let Some(missing) = wanted.iter().find(|login| !named(&after["requested_reviewers"], login)) {
+        bail!("GitHub did not accept the review request for {missing} on #{number}");
     }
     Ok(())
 }
@@ -439,7 +544,11 @@ fn repo_order(items: &[&Tracked]) -> Vec<String> {
 fn below_target(root: &Path, file: &str, g: &Group) -> bool {
     let Ok(c) = std::fs::read_to_string(root.join(file)) else { return true };
     let Ok(deps) = lockfiles::parse(file, &c) else { return true };
-    deps.iter().any(|d| d.name.eq_ignore_ascii_case(&g.package) && cmp_versions(&d.version, &g.target) == Ordering::Less)
+    deps.iter().any(|d| {
+        d.name.eq_ignore_ascii_case(&g.package)
+            && compat_line(&g.ecosystem, &d.version) == g.line
+            && cmp_versions(&d.version, &g.target) == Ordering::Less
+    })
 }
 
 pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, cfg: &FixCfg) -> Result<FixStats> {
@@ -460,11 +569,16 @@ pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, 
             tracing::warn!("fix {name}: archived or token lacks push permission; skipped");
             continue;
         }
-        let (mut groups, unfixable) = groups_for(name, &refs, cfg.max_attempts);
+        let (mut groups, unfixable, majors) = groups_for(name, &refs, cfg.max_attempts);
         groups.truncate(cfg.max_groups_per_repo);
         if !cfg.dry_run {
             for k in &unfixable {
                 note_group(state, k, "No fixed release is published yet.".into());
+            }
+            for (key, note) in &majors {
+                if let Some(t) = state.findings.get_mut(key) {
+                    t.note = Some(note.clone());
+                }
             }
         }
         if groups.is_empty() {
@@ -485,7 +599,10 @@ pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, 
         }
         match fix_repo(gh, state, repo, groups, cfg, &mut stats).await {
             Ok(()) => {}
-            Err(e) => tracing::warn!("fix {name}: {e:#}"),
+            Err(e) => {
+                tracing::error!("fix {name}: {e:#}");
+                stats.errors += 1;
+            }
         }
     }
     Ok(stats)
@@ -515,16 +632,27 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     // the App is the branch's only pusher: an approval from the owner counts only when
     // someone else pushed last, and old branches carry commits pushed with a personal token.
     let base = repo.default_branch.as_str();
+    // The merge gate is the repository's own rule; without it the App proposes nothing.
+    if cfg.bot_authored_only {
+        let rules: Vec<Value> = gh.get(&format!("/repos/{name}/rules/branches/{base}")).await.context("cannot read the branch rules")?;
+        let gated = rules
+            .iter()
+            .any(|r| r["type"] == "pull_request" && r["parameters"]["required_approving_review_count"].as_u64().unwrap_or(0) >= 1);
+        if !gated {
+            bail!("no rule requires an approving review on {base}; no fix PR opened");
+        }
+    }
     // Fetch and push name the URL: a fixer could repoint `origin`.
     let url = format!("https://github.com/{name}.git");
     let auth = git_auth(gh.token());
     sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()], &auth).await?;
-    sh(&dir, "git", &["config", "user.name", "vuln-sentinel[bot]"]).await?;
-    sh(&dir, "git", &["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"]).await?;
+    let (author, email) = commit_identity(cfg.bot_authored_only);
+    sh(&dir, "git", &["config", "user.name", author]).await?;
+    sh(&dir, "git", &["config", "user.email", email]).await?;
     sh(&dir, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
 
-    // (group key, lockfile) pairs that were fixed and committed.
-    let mut fixed: Vec<(String, String)> = Vec::new();
+    // (group key, line, lockfile) triples that were fixed and committed.
+    let mut fixed: Vec<(String, String, String)> = Vec::new();
     for g in &groups {
         let mut tried = false;
         for (file, old) in &g.files {
@@ -534,7 +662,11 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
                 continue;
             }
             tried = true;
-            let res = apply(&dir, file, g, old).await;
+            let before = lines_in(&dir, file, g);
+            let mut res = apply(&dir, file, g, old).await;
+            if res.is_ok() && !lines_in(&dir, file, g).is_subset(&before) {
+                res = Err(anyhow::anyhow!("the package manager moved {} to another major version", g.package));
+            }
             let ok = !still_vulnerable(&dir, file, g, old);
             let changed = !sh(&dir, "git", &["status", "--porcelain"]).await?.trim().is_empty();
             // The branch is rebuilt from the default branch, so we never continue a PR's branch.
@@ -544,7 +676,7 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
                 let msg =
                     format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity);
                 sh(&dir, "git", &["commit", "-q", "-m", &msg]).await?;
-                fixed.push((g.key.clone(), file.clone()));
+                fixed.push((g.key.clone(), g.line.clone(), file.clone()));
             } else {
                 sh(&dir, "git", &["reset", "-q", "--hard"]).await?;
                 sh(&dir, "git", &["clean", "-qfd"]).await?;
@@ -554,7 +686,7 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
                 };
                 let note = format!("Automatic upgrade to {} failed in `{file}`: {}", g.target, why.chars().take(400).collect::<String>());
                 for t in state.group_mut(&g.key) {
-                    if t.status == Status::Open && &t.finding.file == file {
+                    if t.status == Status::Open && &t.finding.file == file && in_line(&t.finding, &g.line) {
                         t.note = Some(note.clone());
                     }
                 }
@@ -564,11 +696,11 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             continue;
         }
         for t in state.group_mut(&g.key) {
-            if t.status == Status::Open {
+            if t.status == Status::Open && in_line(&t.finding, &g.line) {
                 t.fix_attempts += 1;
             }
         }
-        if fixed.iter().any(|(k, _)| k == &g.key) {
+        if fixed.iter().any(|(k, l, _)| k == &g.key && l == &g.line) {
             stats.groups_fixed += 1;
         } else {
             stats.groups_failed += 1;
@@ -576,8 +708,8 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     }
     // A later bump (e.g. `go get` resolving shared golang.org/x modules) must not
     // have undone an earlier one: never claim a package fixed that fell back below target.
-    fixed.retain(|(key, file)| {
-        let g = groups.iter().find(|g| &g.key == key).expect("group of a fixed key");
+    fixed.retain(|(key, line, file)| {
+        let g = groups.iter().find(|g| &g.key == key && &g.line == line).expect("group of a fixed key");
         let ok = !below_target(&dir, file, g);
         if !ok {
             tracing::warn!("{name}: {} fell below {} in {file} after later bumps; not claiming it fixed", g.package, g.target);
@@ -604,9 +736,11 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         }
         return Ok(());
     }
+    let mut head = sh(&dir, "git", &["rev-parse", "HEAD"]).await?.trim().to_string();
     if existing.is_some() && same_as_remote_app_push(&dir, &url, &cfg.branch, &auth).await {
         // Unchanged and last pushed by the App: pushing again would only dismiss approvals.
         tracing::info!("{name}: fix branch unchanged; not pushing");
+        head = existing.as_ref().and_then(|p| p["head"]["sha"].as_str()).unwrap_or_default().to_string();
     } else {
         let refspec = format!("refs/heads/{0}:refs/heads/{0}", cfg.branch);
         sh_env(&dir, "git", &["push", "--quiet", "--force", &url, &refspec], &auth).await?;
@@ -632,15 +766,15 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     let _ = gh.post(&format!("/repos/{name}/issues/{number}/labels"), &json!({"labels": [crate::ticket::LABEL, "security"]})).await;
     let pr_ref = PrRef { number, url: pr["html_url"].as_str().unwrap_or_default().to_string(), auto_merge: false };
     for t in state.findings.values_mut() {
-        if &t.finding.repo == name && t.status == Status::FixProposed && !fixed.iter().any(|(k, f)| *k == t.group() && *f == t.finding.file)
-        {
+        let proposed = fixed.iter().any(|(k, l, f)| *k == t.group() && *f == t.finding.file && in_line(&t.finding, l));
+        if &t.finding.repo == name && t.status == Status::FixProposed && !proposed {
             t.status = Status::Open;
             t.pr = None;
         }
     }
-    for (key, file) in &fixed {
+    for (key, line, file) in &fixed {
         for t in state.group_mut(key) {
-            if matches!(t.status, Status::Open | Status::FixProposed) && &t.finding.file == file {
+            if matches!(t.status, Status::Open | Status::FixProposed) && &t.finding.file == file && in_line(&t.finding, line) {
                 t.status = Status::FixProposed;
                 t.pr = Some(pr_ref.clone());
                 t.note = None;
@@ -649,20 +783,28 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     }
     let (title, body) = pr_text(state, name, number, cfg.auto_merge);
     gh.patch(&format!("/repos/{name}/pulls/{number}"), &json!({"title": title, "body": body})).await?;
-    assign_review(gh, name, &pr, cfg).await?;
+    assign_review(gh, name, &pr, &head, cfg).await?;
     Ok(())
 }
 
+/// Package, ecosystem, target, vulnerability count and issue number.
+type Row = (String, String, String, usize, Option<u64>);
+
 /// PR title/body listing everything the PR currently fixes.
 fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool) -> (String, String) {
-    let mut rows: BTreeMap<String, (String, String, String, usize, Option<u64>)> = BTreeMap::new();
+    let mut rows: BTreeMap<(String, String), Row> = BTreeMap::new();
     for t in state.findings.values() {
         if t.finding.repo != repo || t.status != Status::FixProposed || t.pr.as_ref().map(|p| p.number) != Some(number) {
             continue;
         }
         let f = &t.finding;
-        let e =
-            rows.entry(t.group()).or_insert((f.package.clone(), f.ecosystem.clone(), String::new(), 0, t.issue.as_ref().map(|i| i.number)));
+        let e = rows.entry((t.group(), compat_line(&f.ecosystem, &f.version))).or_insert((
+            f.package.clone(),
+            f.ecosystem.clone(),
+            String::new(),
+            0,
+            t.issue.as_ref().map(|i| i.number),
+        ));
         if let Some(fx) = &f.fixed {
             if e.2.is_empty() || cmp_versions(fx, &e.2) == Ordering::Greater {
                 e.2 = fx.clone();
@@ -680,6 +822,17 @@ fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool) -> (String,
     for (_, _, _, _, issue) in rows.values() {
         if let Some(n) = issue {
             let _ = writeln!(body, "Related issue: #{n} (closed after a clean default-branch scan).");
+        }
+    }
+    let majors: BTreeSet<&str> = state
+        .unresolved()
+        .filter(|t| t.finding.repo == repo)
+        .filter_map(|t| t.note.as_deref().filter(|n| n.starts_with(MAJOR_NOTE)))
+        .collect();
+    if !majors.is_empty() {
+        body.push_str("\n**Not fixed here (major upgrades):**\n");
+        for note in majors {
+            let _ = writeln!(body, "- {note}");
         }
     }
     body.push_str(if auto_merge {
@@ -864,6 +1017,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = |pkg: &str, target: &str| Group {
             key: pkg.into(),
+            line: compat_line("Go", target),
             ecosystem: "Go".into(),
             package: pkg.into(),
             target: target.into(),
@@ -953,10 +1107,11 @@ mod tests {
 
         cfg.assignees = vec!["dennislee928".into()];
         cfg.reviewers = vec!["dennislee928".into()];
-        let (gh, finish) = mock(vec![json_response("{}", ""), json_response("{}", "")]);
-        assign_review(&gh, "org/repo", &json!({"number": 1, "requested_reviewers": []}), &cfg).await.unwrap();
-        let requests = finish();
-        assert_eq!(requests.len(), 2);
+        let accepted = json_response(r#"{"requested_reviewers":[{"login":"dennislee928"}]}"#, "");
+        let (gh, finish) = mock(vec![json_response("{}", ""), json_response("[]", ""), accepted]);
+        assign_review(&gh, "org/repo", &json!({"number": 1, "requested_reviewers": []}), "abc", &cfg).await.unwrap();
+        let mut requests = finish();
+        assert_eq!(requests.remove(1).split(' ').next(), Some("GET"));
         assert!(requests[0].starts_with("POST /repos/org/repo/issues/1/assignees HTTP/1.1"));
         assert!(requests[1].starts_with("POST /repos/org/repo/pulls/1/requested_reviewers HTTP/1.1"));
         for request in &requests {
@@ -1096,10 +1251,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("package.json");
         std::fs::write(&p, "{\n  \"name\": \"x\",\n  \"dependencies\": {\n    \"undici\": \"^5.0.0\"\n  }\n}\n").unwrap();
-        edit_package_json(&p, "undici", "6.29.1", &["overrides"]).unwrap();
-        edit_package_json(&p, "minimist", "1.2.8", &["pnpm", "overrides"]).unwrap();
+        edit_package_json(&p, "undici", "5.29.1", None, &["overrides"]).unwrap();
+        edit_package_json(&p, "minimist", "1.2.8", None, &["pnpm", "overrides"]).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(v["dependencies"]["undici"], "^6.29.1");
+        assert_eq!(v["dependencies"]["undici"], "^5.29.1");
         assert_eq!(v["pnpm"]["overrides"]["minimist"], "^1.2.8");
         assert!(std::fs::read_to_string(&p).unwrap().starts_with("{\n  \"name\""));
     }
@@ -1135,8 +1290,80 @@ mod tests {
             branch: "fix".into(),
             bot_authored_only: true,
         };
-        assign_review(&gh, "o/r", &pr, &cfg).await.unwrap();
+        assert!(assign_review(&gh, "o/r", &pr, "abc", &cfg).await.is_err());
         assert!(finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_is_requested_for_a_new_head_only_and_must_be_accepted() {
+        let pr = json!({"number": 1, "user": {"login": "vuln-sentinel-fix-bot[bot]"}, "requested_reviewers": []});
+        let cfg = FixCfg { bot_authored_only: true, ..cfg(false, &["dennislee928"]) };
+        let reviewed = json_response(r#"[{"user":{"login":"dennislee928"},"state":"APPROVED","commit_id":"abc"}]"#, "");
+        // Already reviewed at this head: nothing is requested.
+        let (gh, finish) = mock(vec![reviewed.clone()]);
+        assign_review(&gh, "o/r", &pr, "abc", &cfg).await.unwrap();
+        assert_eq!(finish().len(), 1);
+        // The head moved on, and GitHub answers without the reviewer: an error.
+        let (gh, finish) = mock(vec![reviewed, json_response(r#"{"requested_reviewers":[]}"#, "")]);
+        let e = assign_review(&gh, "o/r", &pr, "def", &cfg).await.unwrap_err().to_string();
+        assert!(e.contains("did not accept"), "{e}");
+        assert!(finish()[1].starts_with("POST /repos/o/r/pulls/1/requested_reviewers "));
+    }
+
+    #[tokio::test]
+    async fn no_pull_request_without_an_approval_rule() {
+        let mut state = State::default();
+        state.findings.insert("k".into(), tracked("o/r", Status::Open, 0));
+        let repo = Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FixCfg { bot_authored_only: true, workdir: dir.path().into(), ..cfg(false, &["dennislee928"]) };
+        let unreviewed = r#"[{"type":"pull_request","parameters":{"required_approving_review_count":0}}]"#;
+        let (gh, finish) = mock(vec![json_response("[]", ""), json_response(unreviewed, "")]);
+        let (groups, ..) = groups_for("o/r", &state.unresolved().collect::<Vec<_>>(), 3);
+        let mut stats = FixStats::default();
+        let e = fix_repo(&gh, &mut state, &repo, groups, &cfg, &mut stats).await.unwrap_err().to_string();
+        assert!(e.contains("no rule requires an approving review"), "{e}");
+        assert_eq!(stats.prs_opened, 0);
+        assert_eq!(finish().len(), 2);
+    }
+
+    #[test]
+    fn the_app_authors_its_own_commits() {
+        assert_eq!(commit_identity(true), ("vuln-sentinel-fix-bot[bot]", "358770742+vuln-sentinel-fix-bot[bot]@users.noreply.github.com"));
+    }
+
+    #[test]
+    fn upgrades_stay_within_the_installed_major() {
+        let t = |version: &str, fixed: &str, id: &str| {
+            let mut t = tracked("o/r", Status::Open, 0);
+            (t.finding.version, t.finding.fixed, t.finding.vuln_id) = (version.into(), Some(fixed.into()), id.into());
+            t.finding.ecosystem = "npm".into();
+            t
+        };
+        let items = [t("1.2.0", "1.2.9", "a"), t("2.0.0", "2.1.0", "b"), t("1.2.0", "3.0.0", "c"), t("0.3.1", "0.4.0", "d")];
+        let (groups, unfixable, majors) = groups_for("o/r", &items.iter().collect::<Vec<_>>(), 3);
+        let mut got: Vec<(&str, &str)> = groups.iter().map(|g| (g.line.as_str(), g.target.as_str())).collect();
+        got.sort();
+        assert_eq!(got, [("1", "1.2.9"), ("2", "2.1.0")]);
+        assert!(unfixable.is_empty());
+        assert_eq!(majors.len(), 2);
+
+        // An override for one of several majors is limited to it, and a direct
+        // dependency on another major is left alone.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("package.json");
+        std::fs::write(&p, r#"{"dependencies":{"p":"^2.0.0"}}"#).unwrap();
+        edit_package_json(&p, "p", "1.2.9", Some("1"), &["overrides"]).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!((v["dependencies"]["p"].as_str(), v["overrides"]["p@^1"].as_str()), (Some("^2.0.0"), Some("^1.2.9")));
     }
 
     #[test]

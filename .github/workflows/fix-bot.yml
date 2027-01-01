@@ -154,8 +154,10 @@ jobs:
           vs verify
           vs scan
           vs ticket
-          vs fix
+          rc=0
+          vs fix || rc=$?
           vs ticket
+          exit "$rc"
       - name: Assert fix PRs are Bot-authored, gated, not auto-merged
         if: env.DRY_RUN != 'true'
         env:

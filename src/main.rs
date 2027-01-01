@@ -362,6 +362,9 @@ impl App {
         let st = fix::run(&self.gh, &mut self.state, &repos, &cfg).await?;
         tracing::info!("fix: {st:?}");
         self.save_state()?;
+        if st.errors > 0 {
+            anyhow::bail!("{} repositories could not be proposed or sent for review; see the errors above", st.errors);
+        }
         Ok(())
     }
 
@@ -434,7 +437,7 @@ impl App {
         self.collect().await?;
         self.scan(None).await?;
         self.tickets().await?;
-        self.fix().await?;
+        let mut fixing = self.fix().await;
         self.tickets().await?;
         for round in 1..=self.opts.max_iterations {
             let pending = self.state.unresolved().filter(|t| t.status == state::Status::FixProposed).count();
@@ -444,9 +447,10 @@ impl App {
             tracing::info!("round {round}: waiting {} min for {pending} findings with fix PRs", self.opts.poll_minutes);
             tokio::time::sleep(std::time::Duration::from_secs(self.opts.poll_minutes * 60)).await;
             self.verify().await?;
-            self.fix().await?;
+            fixing = fixing.and(self.fix().await);
         }
-        self.archive().await
+        self.archive().await?;
+        fixing
     }
 
     /// Re-render every non-archived day that has a report.
