@@ -101,6 +101,7 @@ impl Fake {
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
+        .args(["-c", "credential.helper="])
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
