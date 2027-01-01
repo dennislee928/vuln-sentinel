@@ -39,7 +39,7 @@ impl GitHub {
         self.api.clone().unwrap_or_default()
     }
 
-    /// Where a repository is cloned from and pushed to.
+    /// Where a repository is cloned from and pushed to. Never carries the token.
     pub fn git_url(&self, repo: &str) -> String {
         #[cfg(test)]
         if let Some(base) = &self.git {
@@ -400,6 +400,12 @@ pub(crate) mod tests {
         assert!(gh.post("/x", &Value::Null).await.is_err());
         assert!(gh.patch("/x", &Value::Null).await.is_err());
         finish();
+    }
+
+    #[test]
+    fn the_clone_url_holds_no_token() {
+        let gh = GitHub::new(reqwest::Client::new(), "ghs_secret".into());
+        assert_eq!(gh.git_url("o/r"), "https://github.com/o/r.git");
     }
 
     #[test]

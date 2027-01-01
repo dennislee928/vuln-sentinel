@@ -6,11 +6,27 @@ import sys
 from pathlib import Path
 
 BOT = "vuln-sentinel-fix-bot[bot]"
+# Owner decision, 2027-01-01: this one PR was merged without a review on 2026-12-07.
+# It is the only exception, and only to the approval requirement.
+MERGED_WITHOUT_APPROVAL = {("dennislee928/QASM", 25)}
 phase = sys.argv[1]
 
 
-def api(path):
-    return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+REVIEWER = "dennislee928"
+
+
+def api(path, *flags):
+    return json.loads(subprocess.check_output(["gh", "api", path, *flags], text=True))
+
+
+def approved_by_reviewer(repo, number, head):
+    """The reviewer's latest verdict is an approval of the merged head commit."""
+    pages = api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", "--paginate", "--slurp")
+    verdicts = [
+        r for page in pages for r in page
+        if r["user"]["login"] == REVIEWER and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+    ]
+    return bool(verdicts) and verdicts[-1]["state"] == "APPROVED" and verdicts[-1]["commit_id"] == head
 
 
 state = json.loads(Path("state/findings.json").read_text())
@@ -26,8 +42,7 @@ for repo, n in prs:
     if pr["merged"]:
         if pr["merged_by"]["login"] == BOT:
             errors.append(f"{repo}#{n} merged by the Bot")
-        reviews = api(f"repos/{repo}/pulls/{n}/reviews?per_page=100")
-        if not any(r["state"] == "APPROVED" and r["user"]["type"] == "User" for r in reviews):
+        if (repo, n) not in MERGED_WITHOUT_APPROVAL and not approved_by_reviewer(repo, n, pr["head"]["sha"]):
             errors.append(f"{repo}#{n} merged without human approval")
     lines.append(f"{repo}#{n} state={pr['state']} merged={pr['merged']} {pr['html_url']}")
 by_status = {}
