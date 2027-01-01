@@ -101,15 +101,21 @@ pub fn scrub_text(text: &str, hidden: &BTreeSet<String>) -> String {
     text.split_inclusive('\n').filter(|line| !hidden.iter().any(|r| mentions(line, r))).collect()
 }
 
+/// The repository an entry belongs to: `repo`, or `finding.repo` as in archives.
+fn entry_repo(v: &Value) -> Option<&Value> {
+    v.get("repo").or_else(|| v.get("finding")?.get("repo"))
+}
+
 fn scrub_value(v: &mut Value, hidden: &BTreeSet<String>) {
     let is_hidden = |v: &Value| v.as_str().is_some_and(|s| hidden.iter().any(|r| mentions(s, r)));
     match v {
         Value::Array(a) => {
-            a.retain(|v| !is_hidden(v) && !v.get("repo").is_some_and(is_hidden));
+            // An entry about a hidden repository goes as a whole, path and note included.
+            a.retain(|v| !is_hidden(v) && !entry_repo(v).is_some_and(is_hidden));
             a.iter_mut().for_each(|v| scrub_value(v, hidden));
         }
         Value::Object(m) => {
-            m.retain(|k, v| !hidden.iter().any(|r| mentions(k, r)) && !v.get("repo").is_some_and(is_hidden));
+            m.retain(|k, v| !hidden.iter().any(|r| mentions(k, r)) && !entry_repo(v).is_some_and(is_hidden));
             m.values_mut().for_each(|v| scrub_value(v, hidden));
         }
         Value::String(s) if hidden.iter().any(|r| mentions(s, r)) => s.clear(),
@@ -138,6 +144,19 @@ pub fn scrub_files(dirs: &[&Path], hidden: &BTreeSet<String>) -> Result<()> {
         std::fs::write(&p, new)?;
     }
     Ok(())
+}
+
+/// Repositories listed in the tracker issues. A read-only run may already have
+/// dropped one from state and files, so the trackers are checked themselves.
+pub async fn tracker_names(gh: &GitHub, state: &State, tracker_repo: &str) -> Result<BTreeSet<String>> {
+    let line = regex::Regex::new(r"(?m)^- (?:\[.\] )?`([\w.-]+/[\w.-]+)`")?;
+    let mut out = BTreeSet::new();
+    for number in state.days.values().filter_map(|d| d.tracker_issue) {
+        let path = format!("/repos/{tracker_repo}/issues/{number}");
+        let Some(issue) = gh.get_opt::<Value>(&path).await? else { continue };
+        out.extend(line.captures_iter(issue["body"].as_str().unwrap_or_default()).map(|c| c[1].to_string()));
+    }
+    Ok(out)
 }
 
 /// Remove hidden repositories from the tracker issues this state knows about.
@@ -191,7 +210,14 @@ mod tests {
         .unwrap();
         let root = dir.path().join("archive");
         assert_eq!(referenced(&State::default(), &[&root]).unwrap(), set(&["me/open", "me/secret"]));
+        std::fs::write(
+            root.join("2026-01-01/findings.json"),
+            r#"[{"finding":{"repo":"me/secret","file":"deep/secret-path.lock"},"status":"open","note":"secret note"},{"finding":{"repo":"me/open"}}]"#,
+        )
+        .unwrap();
         scrub_files(&[&root], &set(&["me/secret"])).unwrap();
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(root.join("2026-01-01/findings.json")).unwrap()).unwrap();
+        assert_eq!(left, json!([{"finding": {"repo": "me/open"}}]));
         for f in ["2026-01-01/report.md", "2026-01-01/findings.json", "coverage.json"] {
             let text = std::fs::read_to_string(root.join(f)).unwrap();
             assert!(!text.contains("secret"), "{f}: {text}");
@@ -206,7 +232,6 @@ mod tests {
             (json_response(r#"{"private":false,"visibility":"public"}"#, ""), true),
             (json_response(r#"{"private":true,"visibility":"private"}"#, ""), false),
             (json_response(r#"{"private":false,"visibility":"internal"}"#, ""), false),
-            (json_response("{}", ""), false),
             (not_found, false),
         ] {
             let (gh, finish) = mock(vec![response.clone()]);

@@ -264,15 +264,15 @@ mod tests {
         let (gh, finish) = mock(vec![
             // PAT: scan targets.
             json_response(
-                r#"[{"full_name":"me/a","private":false},{"full_name":"org/b","private":false},{"full_name":"org/c","private":false}]"#,
+                r#"[{"full_name":"me/a","private":false,"visibility":"public"},{"full_name":"org/b","private":false,"visibility":"public"},{"full_name":"org/c","private":false,"visibility":"public"}]"#,
                 "",
             ),
             // App JWT: installations.
             json_response(r#"[{"id":1,"account":{"login":"me"}},{"id":2,"account":{"login":"org"}}]"#, ""),
             json_response(r#"{"token":"ghs_FAKE1","permissions":{"contents":"write","pull_requests":"write","issues":"write"}}"#, ""),
-            json_response(r#"{"total_count":1,"repositories":[{"full_name":"me/a","private":false}]}"#, ""),
+            json_response(r#"{"total_count":1,"repositories":[{"full_name":"me/a","private":false,"visibility":"public"}]}"#, ""),
             json_response(r#"{"token":"ghs_FAKE2","permissions":{"contents":"read"}}"#, ""),
-            json_response(r#"{"total_count":1,"repositories":[{"full_name":"org/b","private":false}]}"#, ""),
+            json_response(r#"{"total_count":1,"repositories":[{"full_name":"org/b","private":false,"visibility":"public"}]}"#, ""),
             // CI checks for the two visible targets (concurrency 1 keeps order).
             json_response(r#"{"workflows":[{"state":"active","path":".github/workflows/ci.yml"}]}"#, ""),
             json_response(r#"{"workflows":[{"state":"active","path":"dynamic/dependabot/dependabot-updates"}]}"#, ""),
