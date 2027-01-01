@@ -194,6 +194,19 @@ fn listed(issue: &Value) -> impl Iterator<Item = &str> {
     issue["body"].as_str().unwrap_or_default().lines().filter_map(|l| l.strip_prefix("| ⚠️ | [")?.split(']').next())
 }
 
+/// Close a second issue of a group, saying where it is tracked. Whatever fails
+/// is tried again next run, as the issue stays open.
+async fn close_extra(gh: &GitHub, repo: &str, extra: u64, kept: u64) -> bool {
+    let path = format!("/repos/{repo}/issues/{extra}");
+    let pointer = json!({"body": format!("Tracked in #{kept}; closing this one so the package has one open issue. (vuln-sentinel)")});
+    // "not planned" would accept what it lists.
+    let closed = match gh.post(&format!("{path}/comments"), &pointer).await {
+        Ok(_) => gh.patch(&path, &json!({"state": "closed", "state_reason": "completed"})).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    closed.inspect_err(|e| tracing::warn!("cannot close {path}: {e:#}")).is_ok()
+}
+
 /// Create/update/close per-package issues so they mirror state.
 pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<String>, cfg: &TicketCfg) -> Result<TicketStats> {
     let mut stats = TicketStats::default();
@@ -210,7 +223,8 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
             continue; // issues disabled or repo out of scope; tracked in the daily tracker only
         }
         // What a person did with the issues is only known to GitHub.
-        let live = items.iter().any(|t| t.status != Status::Resolved);
+        // An accepted issue stays watched: its owner may open it again.
+        let live = items.iter().any(|t| t.status != Status::Resolved || t.accepted);
         if live && !cfg.dry_run && !cache.contains_key(&repo) {
             match existing_issues(gh, &repo).await {
                 Ok(found) => {
@@ -330,6 +344,10 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
         if open && found.iter().any(|i| i["number"] == issue.number && i["state"] == "closed") {
             issue.open = false;
         }
+        // Or opened again what this had closed.
+        if !open && found.iter().any(|i| i["number"] == issue.number && i["state"] == "open") {
+            issue.open = true;
+        }
         let path = format!("/repos/{repo}/issues/{}", issue.number);
         let desired_state = if open { "open" } else { "closed" };
         let state_changed = issue.open != open;
@@ -370,6 +388,14 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                 Ok(_) => issue.comment_due = false,
                 Err(e) if gone(&e) => issue.comment_due = false,
                 Err(e) => tracing::warn!("cannot comment on {path}: {e:#}"),
+            }
+        }
+        // One open issue per group. Another one is open when an accepted issue
+        // was opened again after a newer one had taken its place.
+        if !deleted && issue.open == open {
+            let others = found.iter().filter(|i| i["state"] == "open").filter_map(|i| i["number"].as_u64());
+            for other in others.filter(|n| *n != issue.number) {
+                stats.closed += usize::from(close_extra(gh, &repo, other, issue.number).await);
             }
         }
         for t in state.group_mut(&group).filter(|t| !t.accepted) {
@@ -773,10 +799,7 @@ mod tests {
                     item.status = Status::Resolved;
                 }
             }
-            let mut replies = vec![json_response("{}", ""), json_response("{}", "")];
-            if !all_gone {
-                replies.insert(0, listing(&[&new]));
-            }
+            let replies = vec![listing(&[&new]), json_response("{}", ""), json_response("{}", "")];
             let (gh, finish) = mock(replies);
             assert_eq!(sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap().closed, 1);
             let requests = finish();
@@ -785,6 +808,42 @@ mod tests {
                 requests.iter().any(|r| r.starts_with("PATCH /repos/me/a/issues/8 ") && r.contains(r#""state":"closed""#)),
                 "{requests:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_issue_opened_again_leaves_one_open_issue() {
+        use crate::github::tests::{json_response, mock};
+        let mut old = on_issue_7("GHSA-1");
+        old.accepted = true;
+        old.issue.as_mut().unwrap().open = false;
+        let mut new = on_issue_7("GHSA-2");
+        new.issue.as_mut().unwrap().number = 8;
+        let repos = HashSet::from(["me/a".to_string()]);
+        // While the findings are there, and after a scan no longer sees them.
+        for gone in [false, true] {
+            let (mut old, mut new) = (old.clone(), new.clone());
+            if gone {
+                (old.status, new.status) = (Status::Resolved, Status::Resolved);
+            }
+            let listing = |seven: &str| {
+                let mut reopened = closed_issue(&[&old], "not_planned");
+                (reopened["state"], reopened["state_reason"]) = (json!(seven), Value::Null);
+                let eight = json!({"number": 8, "state": "open", "body": issue_body(&new.group(), &[&new], &plain_cfg(None))});
+                json_response(&json!([reopened, eight]).to_string(), "")
+            };
+            let mut state = state_of(&[&old, &new]);
+            // Update or close 8, then point at it from 7 and close 7.
+            let mut replies = vec![listing("open")];
+            replies.extend((0..if gone { 4 } else { 3 }).map(|_| json_response("{}", "")));
+            let (gh, finish) = mock(replies);
+            let stats = sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+            assert_eq!(stats.closed, if gone { 2 } else { 1 });
+            let requests = finish();
+            let [.., comment, close] = requests.as_slice() else { panic!("{requests:?}") };
+            assert!(comment.starts_with("POST /repos/me/a/issues/7/comments ") && comment.contains("Tracked in #8"), "{comment}");
+            assert!(close.starts_with("PATCH /repos/me/a/issues/7 ") && close.contains(r#""state_reason":"completed""#), "{close}");
+            assert!(state.findings.values().all(|t| !t.accepted && t.issue.as_ref().is_some_and(|i| i.number == 8)), "{state:?}");
         }
     }
 
