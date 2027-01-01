@@ -1009,6 +1009,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_file_still_counts_as_vulnerable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("yarn.lock"), "version https://git-lfs.github.com/spec/v1\n").unwrap();
+        let g = Group {
+            key: "p".into(),
+            ecosystem: "npm".into(),
+            package: "p".into(),
+            target: "1.0.1".into(),
+            files: BTreeMap::new(),
+            vulns: 1,
+            severity: "HIGH",
+        };
+        assert!(still_vulnerable(dir.path(), "yarn.lock", &g, &["1.0.0".into()]));
+        assert!(below_target(dir.path(), "yarn.lock", &g));
+    }
+
+    #[test]
     fn below_target_catches_skips_and_downgrades() {
         let dir = tempfile::tempdir().unwrap();
         let g = |pkg: &str, target: &str| Group {
