@@ -87,6 +87,17 @@ jobs:
           permission-contents: ${{ inputs.phase == 'scan' && 'read' || 'write' }}
           permission-pull-requests: ${{ inputs.phase == 'scan' && 'read' || 'write' }}
           permission-issues: ${{ inputs.phase == 'scan' && 'read' || 'write' }}
+      - name: Preflight - merge gate ruleset holds for every fix target (read-only)
+        if: inputs.phase == 'fix'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          FIX: ${{ steps.targets.outputs.fix }}
+          STATIC_ONLY: '1'
+        run: |
+          set -euo pipefail
+          for r in ${FIX//,/ }; do
+            REPO="$r" scripts/check-merge-gate.sh
+          done
       - name: Run phase
         env:
           VS_TOKEN: ${{ steps.bot.outputs.token }}
