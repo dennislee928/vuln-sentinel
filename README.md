@@ -77,7 +77,7 @@ A source that is missing its key, or that errors, is shown in the report as *ski
 
 ## Supported lockfiles and fixers
 
-All of these are scanned and get issues. Fix PRs are opened for four:
+All of these are scanned and get issues. `fix` and `run` open fix PRs with each one's own fixer. When fixing and pushing run in [separate jobs](#fixing-and-pushing-in-separate-jobs), only these four are upgraded:
 
 | Ecosystem | Files | Fix |
 |---|---|---|
@@ -86,9 +86,7 @@ All of these are scanned and get issues. Fix PRs are opened for four:
 | Go | `go.mod` | `go get mod@fixed && go mod tidy` |
 | Python | `requirements*.txt` without file hashes | rewrite the pin |
 
-`yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock` and `pubspec.lock` are left to a person, and the issue says so.
-
-A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone, and only if it is allowed: an existing package changes its version, address, integrity value and dependency list, under the same name and registry; a new package comes from the public registry with an integrity value; Go takes no new module. Anything else is left to a person, with the reason in the issue.
+A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone.
 
 ## Merge policy
 
@@ -108,6 +106,15 @@ Fixing runs code from the target repository. To keep it away from the write toke
 
 1. `mode: fix-build` with a token that can only read (`commit-results: "false"`). Pass it the state file from your scan job. It writes the changed manifest and lock files to `bundle-dir`; upload that as an artifact. Give this job no other secret, no App private key, `permissions: contents: read`, `persist-credentials: false` on checkout, and no Actions cache that another job restores.
 2. `mode: fix-push` with the write token, after downloading the artifact. It runs no repository code, and treats the bundle as untrusted: only manifest and lock file names, regular files, bounded size, no path outside the repository, the same base commit. It checks itself that each change removes the vulnerable version, and writes the commit messages and PR text from its own state.
+
+The split run is also stricter about what it accepts. `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock` and `pubspec.lock` are left to a person, and the issue says so. In the four supported formats a change is pushed only if it is allowed, and otherwise left to a person with the reason in the issue:
+
+- An existing npm package may change its version, address, integrity value, dependency lists and the descriptive fields `funding`, `engines`, `license`, `deprecated`, `libc`, `os` and `cpu`, under the same name and registry. Its `bin`, `scripts`, `hasInstallScript` and `workspaces` may not change.
+- A new package comes from the public registry with an integrity value. A new npm package may not declare a `bin`.
+- A dependency is asked for by a version range: no path, archive, URL, alias or tag.
+- Go takes no new module.
+
+None of these rules apply to `fix` or `run`.
 
 [`.github/workflows/fix-target.yml`](.github/workflows/fix-target.yml) is a complete example. A private target needs a read-only token limited to that repository for the first job; do not mint it there from the App key. The PR still contains what the fixers produced, so review it before merging.
 

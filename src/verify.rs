@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 pub struct Upgrade<'a> {
     pub package: &'a str,
@@ -72,9 +73,19 @@ fn matches(pattern: &str, s: &str) -> bool {
     Regex::new(pattern).expect("pattern").is_match(s)
 }
 
-/// A version or range of a registry package: no URL, path, git or alias syntax.
-fn plain_range(s: &str) -> bool {
-    matches(r"^[0-9A-Za-z.*^~<>=|+ \-]*$", s)
+/// A version range as npm writes them: comparators, hyphen ranges and `||`.
+/// Tags, paths, archives, URLs, git and alias specs are none of these.
+fn version_range(s: &str) -> bool {
+    const V: &str = r"v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:-[0-9A-Za-z.\-]+)?(?:\+[0-9A-Za-z.\-]+)?)?)?";
+    static RANGES: OnceLock<Regex> = OnceLock::new();
+    let ranges = RANGES.get_or_init(|| {
+        let one = format!(r"(?:(?:\^|~>?|[<>]=?|=) *)?{V}");
+        let range = format!(r"(?:{V} +- +{V}|{one}(?: +{one})*)?");
+        Regex::new(&format!(r"^ *{range}(?: *\|\| *{range})* *$")).expect("pattern")
+    });
+    // npm reads these endings as a local archive, even after a version.
+    let archive = [".tgz", ".tar", ".tar.gz"].iter().any(|end| s.to_ascii_lowercase().ends_with(end));
+    !archive && ranges.is_match(s)
 }
 
 fn exact_version(s: &str) -> bool {
@@ -121,7 +132,7 @@ fn package_json(before: &str, after: &str, up: &Upgrade) -> Result<()> {
     for section in ["dependencies", "devDependencies", "optionalDependencies", "overrides"] {
         for (name, now) in new.get(section).and_then(Value::as_object).into_iter().flatten() {
             let was = old.get(section).and_then(|s| s.get(name));
-            ensure!(was.is_none_or(|w| w == now || w.as_str().is_some_and(plain_range)), "{name} is not asked for by a version");
+            ensure!(was.is_none_or(|w| w == now || w.as_str().is_some_and(version_range)), "{name} is not asked for by a version");
         }
     }
     Ok(())
@@ -129,13 +140,28 @@ fn package_json(before: &str, after: &str, up: &Upgrade) -> Result<()> {
 
 const NPM_NAME: &str = r"(@[a-z0-9~\-][a-z0-9._~\-]*/)?[A-Za-z0-9~_\-][A-Za-z0-9._~\-]*";
 
-/// What an existing package may change along with its version. The dependency
-/// lists have to, or a release could never need another package.
-const NPM_MAY_CHANGE: &[&str] =
-    &["version", "resolved", "integrity", "dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"];
+/// What an existing package may change along with its version: the dependency
+/// lists, or a release could never need another package, and fields that only
+/// describe it. Its `bin`, `scripts` and install script may not change.
+const NPM_MAY_CHANGE: &[&str] = &[
+    "version",
+    "resolved",
+    "integrity",
+    "dependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "funding",
+    "engines",
+    "license",
+    "deprecated",
+    "libc",
+    "os",
+    "cpu",
+];
 
 /// What a new package's entry may hold: no `name` (an alias), `link`, bundled
-/// files or install script.
+/// files, install script, or `bin`, whose name could stand in for a command.
 const NPM_NEW: &[&str] = &[
     "version",
     "resolved",
@@ -149,7 +175,6 @@ const NPM_NEW: &[&str] = &[
     "os",
     "cpu",
     "libc",
-    "bin",
     "funding",
     "deprecated",
     "dependencies",
@@ -193,7 +218,7 @@ fn npm_lock(before: &str, after: &str, up: &Upgrade) -> Result<()> {
             for section in ["dependencies", "devDependencies", "optionalDependencies"] {
                 if let Some(spec) = expected.get_mut(section).and_then(|d| d.get_mut(up.package)) {
                     let wanted = format!("^{}", up.target);
-                    if spec.as_str().is_some_and(plain_range) && new[key][section][up.package] == wanted {
+                    if spec.as_str().is_some_and(version_range) && new[key][section][up.package] == wanted {
                         *spec = json!(wanted);
                     }
                 }
@@ -256,7 +281,8 @@ fn npm_entry(key: &str, entry: &Value, base: &Map<String, Value>) -> Result<()> 
                         .collect::<BTreeMap<_, _>>()
                 })
             };
-            if installed == name && copies.iter().any(|c| what(c) == what(entry)) {
+            // One with a `bin` may not: where it lands decides which command it hides.
+            if installed == name && fields.get("bin").is_none() && copies.iter().any(|c| what(c) == what(entry)) {
                 return Ok(());
             }
             for field in fields.keys() {
@@ -269,17 +295,13 @@ fn npm_entry(key: &str, entry: &Value, base: &Map<String, Value>) -> Result<()> 
                 );
                 ensure!(registry == NPM_REGISTRY, "a new package must come from {NPM_REGISTRY}, not {registry}");
             }
-            for (_, path) in entry.get("bin").and_then(Value::as_object).into_iter().flatten() {
-                let path = path.as_str().unwrap_or("/");
-                ensure!(!path.starts_with('/') && !path.split(['/', '\\']).any(|p| p == ".."), "bin points outside the package");
-            }
         }
     }
     ensure!(matches(r"^sha512-[A-Za-z0-9+/]+=*$", integrity) || same_version.is_some(), "no sha512 integrity value");
     for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
         for (dep, spec) in entry.get(section).and_then(Value::as_object).into_iter().flatten() {
             let old_spec = was.and_then(|w| w.get(section)).and_then(|s| s.get(dep));
-            let plain = |v: &Value| v.as_str().is_some_and(plain_range);
+            let plain = |v: &Value| v.as_str().is_some_and(version_range);
             // An alias or address stays exactly as it was; anything else is a version.
             ensure!(old_spec == Some(spec) || (plain(spec) && old_spec.is_none_or(plain)), "dependency {dep} would point at {spec}");
         }
@@ -629,12 +651,65 @@ mod tests {
     #[test]
     fn other_fields_and_missing_integrity_are_refused() {
         refused(|p| p[0].1 = entry(PUBLIC, "p", "1.0.1", r#","license":"MIT","hasInstallScript":true"#), "hasInstallScript");
-        refused(|p| p[0].1 = entry(PUBLIC, "p", "1.0.1", r#","license":"GPL""#), "license");
+        refused(|p| p[0].1 = entry(PUBLIC, "p", "1.0.1", r#","license":"MIT","bin":{"p":"cli.js"}"#), "bin");
+        refused(|p| p[0].1 = entry(PUBLIC, "p", "1.0.1", r#","license":"MIT","scripts":{}"#), "scripts");
+        refused(|p| p[0].1 = entry(PUBLIC, "p", "1.0.1", r#","license":"MIT","workspaces":["a"]"#), "workspaces");
         refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", r#","hasInstallScript":true"#), "may not have");
         refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", r#","scripts":{}"#), "may not have");
-        refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", r#","bin":{"q":"../x"}"#), "bin points outside");
+        refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", r#","bin":{"q":"cli.js"}"#), "may not have `bin`");
         refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", r#","dependencies":{"r":"user/repo"}"#), "would point at");
         refused(|p| p[4].1 = p[4].1.replace("sha512-", "md5-"), "integrity");
+    }
+
+    #[test]
+    fn fields_that_only_describe_a_package_may_change() {
+        let described = r#","license":"GPL","funding":{"url":"u"},"engines":{"node":">= 8"},"deprecated":"old","libc":["glibc"],"os":["linux"],"cpu":["x64"]"#;
+        npm(|p| p[0].1 = entry(PUBLIC, "p", "1.0.1", &format!(r#"{described},"dependencies":{{"q":"^2.0.0"}}"#))).unwrap();
+    }
+
+    #[test]
+    fn a_new_package_may_not_bring_a_command() {
+        // A `bin` named `node` replaced the command the tests run.
+        let bin = r#","bin":{"node":"cli.js"}"#;
+        refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", bin), "may not have `bin`");
+        // Nor may a nested package with a command move to where more code sees it.
+        let nested = ("node_modules/x/node_modules/tool", entry(PUBLIC, "tool", "1.0.0", bin));
+        let mut before = base_packages();
+        before.push(nested.clone());
+        let mut after = before.clone();
+        after.push(("node_modules/tool", nested.1));
+        let old = ["1.0.0".to_string()];
+        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None };
+        let e = check("package-lock.json", &lock("1.0.0", &before), &lock("1.0.0", &after), &upgrade).expect_err("moved");
+        assert!(format!("{e:#}").contains("may not have `bin`"), "{e:#}");
+    }
+
+    #[test]
+    fn a_dependency_is_asked_for_by_version_range_only() {
+        for spec in ["1.2.3", "^1.2.3", "~1.2", ">= 2.1.2 < 3.0.0", "1.x || >=2.5.0 <3", "1.2.3 - 2.0.0", "*", "", "v1.0.0-rc.1+b"] {
+            assert!(version_range(spec), "{spec}");
+        }
+        for spec in [".", "..", "x.tgz", "1.2.3-x.tgz", "a.tar.gz", "./p", "../p", "/p", "~/p", "file:p", "latest", "user/repo", "npm:q@1"]
+        {
+            assert!(!version_range(spec), "{spec}");
+        }
+        for spec in [".", "..", "x.tgz"] {
+            let dependency = format!(r#","dependencies":{{"r":"{spec}"}}"#);
+            refused(|p| p[4].1 = entry(PUBLIC, "q", "2.0.0", &dependency), "would point at");
+        }
+    }
+
+    /// The e2e lab's files with minimist 1.2.5 planted, and what the fixer made
+    /// of them: 1.2.8 has a `funding` field that 1.2.5 has not.
+    #[test]
+    fn the_labs_own_upgrade_is_accepted() {
+        let old = ["1.2.5".to_string()];
+        let upgrade = Upgrade { package: "minimist", target: "1.2.6", old: &old, line: None };
+        let (before, after) = (include_str!("testdata/lab/lock.before.json"), include_str!("testdata/lab/lock.after.json"));
+        assert!(!before.contains("funding") && after.contains("funding"));
+        check("package-lock.json", before, after, &upgrade).unwrap();
+        let (before, after) = (include_str!("testdata/lab/package.before.json"), include_str!("testdata/lab/package.after.json"));
+        check("package.json", before, after, &upgrade).unwrap();
     }
 
     fn cargo(packages: &[(&str, &str, &str, &str)]) -> String {

@@ -568,7 +568,7 @@ fn still_vulnerable(root: &Path, file: &str, g: &Group, old: &[String]) -> bool 
 
 /// One group per package and installed line, the groups with no fixed release,
 /// and the findings (by state key) that only a major upgrade fixes.
-fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>, Vec<String>, Vec<(String, String)>) {
+fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32, narrow: bool) -> (Vec<Group>, Vec<String>, Vec<(String, String)>) {
     let mut by: BTreeMap<String, Vec<&Tracked>> = BTreeMap::new();
     for t in items.iter().filter(|t| t.finding.repo == repo && t.status != Status::Resolved && !t.accepted) {
         by.entry(t.group()).or_default().push(t);
@@ -587,7 +587,7 @@ fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32) -> (Vec<Group>,
         let mut lines: BTreeMap<String, Vec<&Tracked>> = BTreeMap::new();
         for t in v {
             let f = &t.finding;
-            if !verify::supported(&f.file) {
+            if narrow && !verify::supported(&f.file) {
                 majors.push((f.key(), needs_person(&f.file, "its format is not upgraded automatically")));
             } else if needs_major(f) {
                 let fixed = f.fixed.as_deref().unwrap_or_default();
@@ -770,6 +770,14 @@ pub enum Stage<'a> {
     Push(&'a Path),
 }
 
+impl Stage<'_> {
+    /// The split run holds the hand-over to the rules of `verify`, and leaves the
+    /// formats without a rule to a person. `Both` does neither.
+    fn is_split(self) -> bool {
+        !matches!(self, Stage::Both)
+    }
+}
+
 pub async fn run_stage(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, cfg: &FixCfg, stage: Stage<'_>) -> Result<FixStats> {
     let mut stats = FixStats::default();
     if cfg.bot_authored_only && !cfg.dry_run && cfg.reviewers.is_empty() {
@@ -791,7 +799,7 @@ pub async fn run_stage(gh: &GitHub, state: &mut State, repos: &HashMap<String, R
             tracing::warn!("fix {name}: archived or token lacks push permission; skipped");
             continue;
         }
-        let (mut groups, unfixable, majors) = groups_for(name, &refs, cfg.max_attempts);
+        let (mut groups, unfixable, majors) = groups_for(name, &refs, cfg.max_attempts, stage.is_split());
         groups.truncate(cfg.max_groups_per_repo);
         if !cfg.dry_run {
             for k in &unfixable {
@@ -831,7 +839,7 @@ pub async fn run_stage(gh: &GitHub, state: &mut State, repos: &HashMap<String, R
         let done = match stage {
             Stage::Both => fix_repo(gh, state, repo, groups, cfg, &mut stats, None).await,
             Stage::Push(dir) => fix_repo(gh, state, repo, groups, cfg, &mut stats, Some(dir)).await,
-            Stage::Build(dir) => match build(gh, repo, &groups, cfg).await {
+            Stage::Build(dir) => match build(gh, repo, &groups, cfg, true).await {
                 Ok(bundle) => bundle.write(dir, name),
                 Err(e) => Err(e),
             },
@@ -872,6 +880,7 @@ async fn fix_repo(
     let name = &repo.full_name;
     // Read first: without the fix job's output nothing on GitHub is touched.
     let handed_over = handed_over.map(|dir| Bundle::read(dir, name)).transpose()?;
+    let split = handed_over.is_some();
     let owner = name.split('/').next().unwrap_or_default();
     let open_prs: Vec<Value> =
         gh.get(&format!("/repos/{name}/pulls?head={owner}:{}&state=open", crate::github::encode_ref(&cfg.branch))).await?;
@@ -900,14 +909,14 @@ async fn fix_repo(
     }
     let bundle = match handed_over {
         Some(bundle) => bundle,
-        None => build(gh, repo, &groups, cfg).await?,
+        None => build(gh, repo, &groups, cfg, false).await?,
     };
-    publish(gh, state, repo, groups, bundle, existing, cfg, stats).await
+    publish(gh, state, repo, groups, bundle, existing, cfg, stats, split).await
 }
 
 /// Clone the default branch and run the fixers on it. This runs repository code,
 /// and needs no more than read access.
-async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg) -> Result<Bundle> {
+async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow: bool) -> Result<Bundle> {
     let name = &repo.full_name;
     let dir = cfg.workdir.join(name.replace('/', "__"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -954,10 +963,12 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg) -> Resu
                         let step = Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files };
                         // The next upgrade starts from what the push job will
                         // accept: a change it refuses is handed over, not kept.
-                        sh(&dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
-                        if check_step(&dir, &step, g, file, old).is_ok() {
-                            apply_step(&dir, &step).await?;
-                            sh(&dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
+                        if narrow {
+                            sh(&dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
+                            if check_step(&dir, &step, g, file, old).is_ok() {
+                                apply_step(&dir, &step).await?;
+                                sh(&dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
+                            }
                         }
                         bundle.steps.push(step);
                     }
@@ -1032,6 +1043,7 @@ async fn publish(
     existing: Option<Value>,
     cfg: &FixCfg,
     stats: &mut FixStats,
+    split: bool,
 ) -> Result<()> {
     let name = &repo.full_name;
     let clean = cfg.workdir.join(format!("{}__push", name.replace('/', "__")));
@@ -1054,7 +1066,8 @@ async fn publish(
     // (group key, line, lockfile) triples that were fixed and committed.
     let mut fixed: Vec<(String, String, String)> = Vec::new();
     for g in &groups {
-        let mut tried = false;
+        // Files an upgrade was tried in: only their findings use an attempt.
+        let mut tried: Vec<&String> = Vec::new();
         for (file, old) in &g.files {
             if !below_target(&clean, file, g) {
                 continue;
@@ -1064,7 +1077,7 @@ async fn publish(
             let step = bundle.steps.iter().find(|s| (&s.key, &s.line, &s.file) == (&g.key, &g.line, file));
             // A refused change is no attempt and no failure of the run: a person
             // takes over, and the upgrades after it are made without it.
-            if let Some(e) = step.and_then(|step| check_step(&clean, step, g, file, old).err()) {
+            if let Some(e) = step.filter(|_| split).and_then(|step| check_step(&clean, step, g, file, old).err()) {
                 tracing::warn!("{name}: the change for {} in {file} is left to a person: {e:#}", g.package);
                 let note = needs_person(file, &format!("{e:#}"));
                 for t in state.group_mut(&g.key) {
@@ -1074,7 +1087,7 @@ async fn publish(
                 }
                 continue;
             }
-            tried = true;
+            tried.push(file);
             if let Some(step) = step {
                 let before = lines_in(&clean, file, g);
                 apply_step(&clean, step).await?;
@@ -1099,11 +1112,11 @@ async fn publish(
                 }
             }
         }
-        if !tried {
+        if tried.is_empty() {
             continue;
         }
         for t in state.group_mut(&g.key) {
-            if t.status == Status::Open && in_line(&t.finding, &g.line) {
+            if t.status == Status::Open && tried.contains(&&t.finding.file) && in_line(&t.finding, &g.line) {
                 t.fix_attempts += 1;
             }
         }
@@ -2145,7 +2158,9 @@ mod tests {
         }
         let mut notes = Vec::new();
         for run in 0..2 {
-            let (stats, _) = stage_run(root.path(), &mut state, Stage::Both, opened_pr()).await;
+            let handed = root.path().join(format!("handed{run}"));
+            stage_run(root.path(), &mut state, Stage::Build(&handed), vec![]).await;
+            let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&handed), opened_pr()).await;
             assert_eq!((stats.errors, stats.groups_fixed, stats.groups_failed), (0, 1, 0), "run {run}");
             assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), before.replace("q==1.0.0", "q==1.0.1"));
             let refused = state.findings.values().find(|t| t.finding.package == "p").unwrap();
@@ -2156,6 +2171,41 @@ mod tests {
         }
         // The same words every time, so the issue is written once.
         assert!(notes[0] == notes[1] && notes[0].starts_with(NEEDS_PERSON) && notes[0].contains("file hashes"), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_package_refused_in_one_file_uses_no_attempt_when_another_is_fixed() {
+        let root = tempfile::tempdir().unwrap();
+        let hashed = "p==1.0.0 \\\n    --hash=sha256:00\n";
+        let (remote, _) = seeded(root.path(), &[("requirements.txt", hashed), ("sub/requirements.txt", "p==1.0.0\n")]);
+        let mut state = open_in(&["requirements.txt", "sub/requirements.txt"]);
+        let handed = root.path().join("handed");
+        stage_run(root.path(), &mut state, Stage::Build(&handed), vec![]).await;
+        let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&handed), opened_pr()).await;
+        assert_eq!((stats.errors, stats.groups_fixed), (0, 1));
+        assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), hashed);
+        let of = |file: &str| state.findings.values().find(|t| t.finding.file == file).unwrap();
+        assert_eq!((of("requirements.txt").status, of("requirements.txt").fix_attempts), (Status::Open, 0));
+        assert_eq!((of("sub/requirements.txt").status, of("sub/requirements.txt").fix_attempts), (Status::FixProposed, 1));
+    }
+
+    #[tokio::test]
+    async fn fix_and_run_apply_none_of_the_hand_over_rules() {
+        // A hashed pin, which `fix-push` leaves to a person, is bumped as before.
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("requirements.txt", "p==1.0.0 \\\n    --hash=sha256:00\n")]);
+        let (stats, _) = stage_run(root.path(), &mut open_in(&["requirements.txt"]), Stage::Both, opened_pr()).await;
+        assert_eq!((stats.errors, stats.prs_opened), (0, 1));
+        assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), "p==1.0.1 \\\n    --hash=sha256:00\n");
+
+        // Nor is any format held back from its fixer.
+        for file in ["yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock", "pubspec.lock"] {
+            let state = open_in(&[file]);
+            let items: Vec<&Tracked> = state.findings.values().collect();
+            let (groups, _, notes) = groups_for("o/r", &items, 3, false);
+            assert!(groups.len() == 1 && notes.is_empty(), "{file}");
+            assert!(groups_for("o/r", &items, 3, true).0.is_empty(), "{file}");
+        }
     }
 
     #[tokio::test]
@@ -2223,7 +2273,7 @@ mod tests {
             state.findings.insert(t.finding.key(), t);
         }
         assert_eq!(state.findings.len(), 2);
-        let groups = groups_for("o/r", &state.findings.values().collect::<Vec<_>>(), 3).0;
+        let groups = groups_for("o/r", &state.findings.values().collect::<Vec<_>>(), 3, false).0;
         assert_eq!(groups.iter().map(|g| g.vulns).collect::<Vec<_>>(), [1]);
         for t in state.findings.values_mut() {
             t.status = Status::FixProposed;
@@ -2258,7 +2308,7 @@ mod tests {
     }
 
     async fn fix_repo_for_test(gh: &GitHub, state: &mut State, repo: &Repo, cfg: &FixCfg) -> Result<()> {
-        let groups = groups_for(&repo.full_name, &state.unresolved().collect::<Vec<_>>(), 3).0;
+        let groups = groups_for(&repo.full_name, &state.unresolved().collect::<Vec<_>>(), 3, false).0;
         fix_repo(gh, state, repo, groups, cfg, &mut FixStats::default(), None).await
     }
 
@@ -2479,7 +2529,7 @@ mod tests {
             t
         };
         let items = [t("1.2.0", "1.2.9", "a"), t("2.0.0", "2.1.0", "b"), t("1.2.0", "3.0.0", "c"), t("0.3.1", "0.4.0", "d")];
-        let (groups, unfixable, majors) = groups_for("o/r", &items.iter().collect::<Vec<_>>(), 3);
+        let (groups, unfixable, majors) = groups_for("o/r", &items.iter().collect::<Vec<_>>(), 3, false);
         let mut got: Vec<(&str, &str)> = groups.iter().map(|g| (g.line.as_str(), g.target.as_str())).collect();
         got.sort();
         assert_eq!(got, [("1", "1.2.9"), ("2", "2.1.0")]);
