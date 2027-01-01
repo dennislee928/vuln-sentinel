@@ -1471,6 +1471,7 @@ mod tests {
             (vec!["owner"], Some(vec![]), 0),
             (vec!["owner"], Some(vec![review("APPROVED", "old")]), 0),
             (vec!["owner"], Some(vec![review("APPROVED", "abc"), review("CHANGES_REQUESTED", "abc")]), 0),
+            (vec!["owner"], Some(vec![review("APPROVED", "abc").replace("owner", "someone-else")]), 0),
             (vec!["owner"], Some(vec![review("APPROVED", "abc")]), 1),
         ] {
             let mut responses = vec![pr.clone(), checks[0].clone(), checks[1].clone()];
