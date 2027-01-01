@@ -16,7 +16,7 @@ inputs:
     description: "Token type: pat | app (GitHub App installation token)"
     default: pat
   mode:
-    description: "Pipeline step: run | collect | scan | ticket | fix | verify | archive"
+    description: "Pipeline step: run | collect | scan | ticket | fix | fix-build | fix-push | verify | archive"
     default: run
   owners:
     description: Comma-separated user/org logins to scan (default - you and every org you belong to)
@@ -72,6 +72,9 @@ inputs:
   poll-minutes:
     description: "`run` mode - minutes between verify rounds"
     default: "10"
+  bundle-dir:
+    description: Directory `fix-build` writes and `fix-push` reads
+    default: fix-bundle
   report-dir:
     description: Directory for daily {date}.md reports
     default: reports
@@ -157,7 +160,7 @@ runs:
         echo "$bin" >> "$GITHUB_PATH"
 
     - name: Install fixer tooling
-      if: inputs.install-fix-tools == 'true' && inputs.dry-run != 'true' && contains(fromJSON('["run","fix","verify"]'), inputs.mode)
+      if: inputs.install-fix-tools == 'true' && inputs.dry-run != 'true' && contains(fromJSON('["run","fix","fix-build","verify"]'), inputs.mode)
       shell: bash
       run: |
         corepack enable 2>/dev/null || sudo corepack enable 2>/dev/null || true
@@ -196,6 +199,7 @@ runs:
           --archive-dir "${{ inputs.archive-dir }}"
           --state-file "${{ inputs.state-file }}"
           --tracker-branch "${GITHUB_REF_NAME:-main}")
+        [[ "$IN_MODE" == fix-* ]] && args+=(--bundle-dir "${{ inputs.bundle-dir }}")
         [ -n "$IN_OWNERS" ] && args+=(--owners "$IN_OWNERS")
         [ -n "$IN_REPOS" ] && args+=(--repos "$IN_REPOS")
         [ -n "$IN_EXCLUDE" ] && args+=(--exclude "$IN_EXCLUDE")
@@ -215,7 +219,7 @@ runs:
         fi
 
     - name: Commit results
-      if: always() && inputs.commit-results == 'true' && inputs.dry-run != 'true'
+      if: always() && inputs.commit-results == 'true' && inputs.dry-run != 'true' && inputs.mode != 'fix-build'
       shell: bash
       run: |
         set -euo pipefail
