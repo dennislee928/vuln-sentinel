@@ -1327,6 +1327,10 @@ mod tests {
         assert!(plain_path(dir.path(), "package.json").is_err());
         assert!(plain_path(dir.path(), "../package.json").is_err());
         assert!(plain_path(dir.path(), "sub/package.json").is_ok());
+        // A linked directory would let a write land outside the clone.
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+        assert!(plain_path(dir.path(), "linked/package.json").is_err());
     }
 
     async fn fix_repo_for_test(gh: &GitHub, state: &mut State, repo: &Repo, cfg: &FixCfg) -> Result<()> {
