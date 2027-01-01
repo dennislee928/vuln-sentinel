@@ -172,8 +172,14 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
         // helper: git erases a stored login when a server rejects a request.
         cmd.args(["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "http.sslVerify=true"]);
     }
+    #[cfg(test)]
+    if prog == "git" {
+        cmd.args(["-c", "protocol.https.allow=never", "-c", "protocol.ssh.allow=never"]);
+    }
+    cmd.args(args);
+    #[cfg(test)]
+    isolate(cmd.as_std_mut());
     let fut = cmd
-        .args(args)
         .current_dir(dir)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .env("YARN_IGNORE_PATH", "1")
@@ -194,6 +200,14 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
         bail!("{prog} {}: {}", redact(&args.join(" ")), err.chars().rev().take(400).collect::<String>().chars().rev().collect::<String>());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Tests must not be able to touch this machine's git settings or logins.
+#[cfg(test)]
+fn isolate(cmd: &mut std::process::Command) {
+    let home = std::env::temp_dir().join("vuln-sentinel-test-home");
+    let _ = std::fs::create_dir_all(&home);
+    cmd.env("HOME", home).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
 }
 
 /// Strip credentials embedded in clone URLs from tool output.
@@ -989,7 +1003,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (remote, work) = (tmp.path().join("remote.git"), tmp.path().join("work"));
         let git = |dir: &Path, args: &[&str]| {
-            let ok = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap().success();
+            let mut cmd = std::process::Command::new("git");
+            isolate(&mut cmd);
+            let ok = cmd.args(args).current_dir(dir).status().unwrap().success();
             assert!(ok, "git {args:?}");
         };
         git(tmp.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
@@ -1162,6 +1178,8 @@ mod tests {
         sh(dir.path(), "git", &commit).await.unwrap();
         let helpers = sh(dir.path(), "git", &["config", "--get-all", "credential.helper"]).await.unwrap();
         assert_eq!(helpers.lines().last(), Some(""), "{helpers}");
+        let e = sh(dir.path(), "git", &["ls-remote", "https://github.com/o/r.git"]).await.unwrap_err().to_string();
+        assert!(e.contains("not allowed"), "{e}");
 
         let auth = git_auth("ghs_token");
         assert!(auth.iter().all(|(_, v)| !v.contains("ghs_token")));
