@@ -6,6 +6,7 @@ mod fix;
 mod github;
 mod identity;
 mod model;
+mod privacy;
 mod report;
 mod repos;
 mod scan;
@@ -183,13 +184,36 @@ impl App {
         std::fs::read_to_string(self.collection_json(date)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
+    /// Drop repositories that are not public from state and from earlier
+    /// outputs. A dry run only drops them from memory.
+    async fn purge_private(&mut self) -> Result<()> {
+        let dirs = [self.opts.report_dir.as_path(), self.opts.archive_dir.as_path()];
+        let names = privacy::referenced(&self.state, &dirs)?;
+        let hidden = privacy::hidden(&self.gh, names, self.opts.concurrency).await?;
+        if hidden.is_empty() {
+            return Ok(());
+        }
+        tracing::info!("removing {} repositories that are not public from all outputs", hidden.len());
+        if !self.opts.dry_run {
+            if let Some(tracker) = &self.opts.tracker_repo {
+                privacy::scrub_trackers(&self.gh, &self.state, tracker, &hidden).await?;
+            }
+            privacy::scrub_files(&dirs, &hidden)?;
+        }
+        privacy::purge_state(&mut self.state, &hidden);
+        self.save_state()
+    }
+
     fn save_state(&self) -> Result<()> {
+        if self.opts.dry_run {
+            return Ok(());
+        }
         self.state.save(&self.opts.state_file)
     }
 
     /// Re-render the markdown report for `date` unless it was already archived.
     fn write_report(&self, date: &str) -> Result<()> {
-        if self.state.days.get(date).map(|d| d.archived).unwrap_or(false) {
+        if self.opts.dry_run || self.state.days.get(date).map(|d| d.archived).unwrap_or(false) {
             return Ok(());
         }
         let c = self.load_collection(date);
@@ -211,6 +235,10 @@ impl App {
         let c = feeds::collect(&ctx).await;
         for f in &c.feeds {
             tracing::info!("feed {}: {:?}", f.source, f.status);
+        }
+        if self.opts.dry_run {
+            tracing::info!("[dry-run] collected {} advisories; nothing written", c.advisories.len());
+            return Ok(());
         }
         std::fs::create_dir_all(&self.opts.report_dir)?;
         std::fs::write(self.collection_json(&self.date), serde_json::to_string_pretty(&c)?)?;
@@ -350,6 +378,10 @@ impl App {
 
     async fn archive(&mut self) -> Result<()> {
         let days = archive::archivable(&self.state);
+        if self.opts.dry_run {
+            tracing::info!("[dry-run] would archive {} days", days.len());
+            return Ok(());
+        }
         let cfg = self.ticket_cfg();
         for d in &days {
             self.write_report(d)?;
@@ -378,10 +410,12 @@ impl App {
         };
         let jwt = app_auth::app_jwt(&app_id, &key, Utc::now().timestamp())?;
         let c = coverage::collect(&self.gh, &self.gh.with_token(jwt), &self.filter(), self.opts.concurrency).await?;
-        std::fs::create_dir_all(&self.opts.report_dir)?;
         let base = self.opts.report_dir.join(format!("coverage-{}", self.date));
-        std::fs::write(base.with_extension("md"), coverage::render(&self.date, &c))?;
-        std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&c)?)?;
+        if !self.opts.dry_run {
+            std::fs::create_dir_all(&self.opts.report_dir)?;
+            std::fs::write(base.with_extension("md"), coverage::render(&self.date, &c))?;
+            std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&c)?)?;
+        }
         println!(
             "App sees {} of {} scan targets; fixable {}, scan-only {}, not selected {}, not installed {} ({})",
             c.visible(),
@@ -461,6 +495,7 @@ async fn main() -> Result<()> {
     if cli.cmd.writes_to_github() && !app.opts.dry_run {
         identity::require_bot_writer(&app.gh, app.opts.allow_user_writes).await?;
     }
+    app.purge_private().await?;
     match cli.cmd {
         Cmd::Collect => app.collect().await?,
         Cmd::Scan => app.scan(None).await?,
@@ -489,6 +524,89 @@ mod cli_tests {
             assert!(!Cli::try_parse_from(["vuln-sentinel", mode]).unwrap().cmd.writes_to_github(), "{mode}");
         }
         assert!(Cli::try_parse_from(["vuln-sentinel", "fix", "--allow-user-writes"]).unwrap().opts.allow_user_writes);
+    }
+
+    fn app(dir: &std::path::Path, args: &[&str], gh: GitHub) -> App {
+        let path = |n: &str| dir.join(n).display().to_string();
+        let mut argv = vec!["vuln-sentinel".to_string()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        for (flag, value) in [("--report-dir", "reports"), ("--archive-dir", "archive"), ("--state-file", "state/findings.json")] {
+            argv.extend([flag.to_string(), path(value)]);
+        }
+        let opts = Cli::try_parse_from(argv).unwrap().opts;
+        App { gh, http: reqwest::Client::new(), date: "2026-01-02".into(), now: Utc::now(), state: State::default(), opts, repos: None }
+    }
+
+    fn tracked(repo: &str) -> state::Tracked {
+        serde_json::from_value(serde_json::json!({
+            "finding": {"repo": repo, "file": "go.mod", "ecosystem": "Go", "package": "p", "version": "1.0.0",
+                "vuln_id": "X", "aliases": [], "summary": "", "severity": null, "fixed": null, "new_today": false},
+            "day": "2026-01-01", "status": "resolved", "first_seen": "2026-01-01T00:00:00Z", "last_seen": "2026-01-01T00:00:00Z",
+            "resolved_at": null, "issue": null, "pr": null, "fix_attempts": 0, "note": null
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("reports")).unwrap();
+        std::fs::write(dir.path().join("reports/2026-01-01.md"), "kept").unwrap();
+        let (gh, finish) = crate::github::tests::mock(vec![]);
+        let mut app = app(dir.path(), &["archive", "--dry-run"], gh);
+        app.state.days.entry("2026-01-01".into()).or_default().repos_scanned = 1;
+        app.archive().await.unwrap();
+        app.save_state().unwrap();
+        app.write_report("2026-01-01").unwrap();
+        assert!(!dir.path().join("archive").exists() && !dir.path().join("state").exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("reports/2026-01-01.md")).unwrap(), "kept");
+        assert!(finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_turned_private_disappears_everywhere() {
+        use crate::github::tests::{json_response, mock};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("reports")).unwrap();
+        std::fs::write(dir.path().join("reports/2026-01-01.md"), "| `me/secret` |\n| other |\n").unwrap();
+        let (gh, finish) = mock(vec![
+            json_response(r#"{"private":true}"#, ""),
+            json_response(r#"{"body":"- `me/secret` pkg\n- total\n"}"#, ""),
+            json_response("{}", ""),
+        ]);
+        let mut app = app(dir.path(), &["ticket", "--tracker-repo", "me/ops"], gh);
+        app.state.findings.insert("me/secret:x".into(), tracked("me/secret"));
+        app.state.days.entry("2026-01-01".into()).or_default().tracker_issue = Some(7);
+        app.purge_private().await.unwrap();
+        assert!(app.state.findings.is_empty());
+        for f in ["reports/2026-01-01.md", "state/findings.json"] {
+            assert!(!std::fs::read_to_string(dir.path().join(f)).unwrap().contains("secret"), "{f}");
+        }
+        let requests = finish();
+        assert!(requests[2].starts_with("PATCH /repos/me/ops/issues/7 "), "{}", requests[2]);
+        assert!(!requests[2].contains("secret"));
+    }
+
+    #[test]
+    fn dry_runs_in_workflows_get_no_write_token_and_publish_nothing() {
+        let action = include_str!("../action.yml");
+        assert!(action.contains("inputs.commit-results == 'true' && inputs.dry-run != 'true'"));
+        for (workflow, dry) in [
+            (include_str!("../.github/workflows/fix-bot.yml"), "env.DRY_RUN != 'true'"),
+            (include_str!("../.github/workflows/rollout-stage.yml"), "inputs.phase != 'scan'"),
+        ] {
+            assert!(!workflow.lines().any(|l| l.trim_start().starts_with("permission-") && l.trim_end().ends_with(": write")));
+            for step in workflow.split("\n      - ").filter(|s| s.contains("actions/upload-artifact")) {
+                assert!(step.contains(dry), "{step}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_merge_is_off_in_the_action() {
+        let action = include_str!("../action.yml");
+        let input = action.split("\n  auto-merge:").nth(1).unwrap();
+        assert!(input.split("default:").nth(1).unwrap().trim_start().starts_with("\"false\""));
     }
 
     #[test]

@@ -55,7 +55,7 @@ impl GitHub {
             let resp = match rb.send().await {
                 Ok(r) => r,
                 Err(e) if attempt < 5 => {
-                    tracing::warn!("github {path}: {e}; retrying");
+                    tracing::warn!("github request failed ({}); retrying", if e.is_timeout() { "timeout" } else { "connection" });
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                     continue;
@@ -79,7 +79,7 @@ impl GitHub {
                         Some(Duration::from_secs(secs as u64))
                     })
                     .unwrap_or(delay);
-                tracing::warn!("github {path}: {s}; backing off {wait:?}");
+                tracing::warn!("github: {s}; backing off {wait:?}");
                 tokio::time::sleep(wait).await;
                 delay *= 2;
                 continue;

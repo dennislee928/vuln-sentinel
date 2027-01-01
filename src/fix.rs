@@ -1,7 +1,7 @@
 //! Automated remediation: bump vulnerable dependencies with each ecosystem's
-//! native tooling, open one rolling PR per repository, and merge it once CI is
-//! green (GitHub auto-merge when required checks exist; otherwise by
-//! inspecting check runs ourselves).
+//! native tooling and open one rolling PR per repository. It merges only when
+//! asked to, after the required reviewers approved the current head and CI is
+//! green. It never changes repository settings.
 use crate::github::GitHub;
 use crate::model::cmp_versions;
 use crate::repos::Repo;
@@ -9,9 +9,10 @@ use crate::scan::lockfiles;
 use crate::state::{PrRef, State, Status, Tracked};
 use crate::ticket::{target_version, top_severity};
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,7 +20,7 @@ use tokio::process::Command;
 
 pub struct FixCfg {
     pub dry_run: bool,
-    /// Merge fix PRs once CI passes.
+    /// Merge fix PRs once every reviewer approved and CI passes.
     pub auto_merge: bool,
     /// Also merge PRs in repos that have no CI checks at all.
     pub merge_without_checks: bool,
@@ -45,9 +46,7 @@ pub struct FixStats {
     pub groups_failed: usize,
     pub prs_opened: usize,
     pub prs_updated: usize,
-    pub auto_merge_enabled: usize,
     pub merged: usize,
-    pub dependabot_enabled: usize,
 }
 
 struct Group {
@@ -61,11 +60,72 @@ struct Group {
     severity: &'static str,
 }
 
+/// The only variables a subprocess inherits. Fixers run code that the target
+/// repository controls, so tokens and runner credentials must not be visible.
+const INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "GOPATH",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GEM_HOME",
+    "GEM_PATH",
+    "COMPOSER_HOME",
+    "PUB_CACHE",
+    "COREPACK_HOME",
+    "PNPM_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// Git settings that authenticate one command without writing the token into
+/// the clone, where a fixer could read it.
+fn git_auth(token: &str) -> Vec<(&'static str, String)> {
+    let basic = STANDARD.encode(format!("x-access-token:{token}"));
+    vec![
+        ("GIT_CONFIG_COUNT", "1".into()),
+        ("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader".into()),
+        ("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}")),
+    ]
+}
+
 async fn sh(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
+    sh_env(dir, prog, args, &[]).await
+}
+
+async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -> Result<String> {
     tracing::debug!("{}$ {prog} {}", dir.display(), redact(&args.join(" ")));
-    let fut = Command::new(prog)
+    let mut cmd = Command::new(prog);
+    cmd.env_clear().envs(INHERITED_ENV.iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
+    if prog == "git" {
+        // A fixer may have written hooks or settings into the clone.
+        cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "http.sslVerify=true"]);
+    }
+    let fut = cmd
         .args(args)
         .current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .env("YARN_IGNORE_PATH", "1")
+        .env("YARN_ENABLE_SCRIPTS", "false")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("CI", "true")
         .env("npm_config_ignore_scripts", "true")
@@ -200,7 +260,7 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
         }
         "pnpm" => {
             edit_package_json(&dir.join("package.json"), name, target, &["pnpm", "overrides"])?;
-            sh(&dir, "pnpm", &["install", "--lockfile-only", "--ignore-scripts"]).await?;
+            sh(&dir, "pnpm", &["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"]).await?;
         }
         "go" => {
             let before = go_directive(&std::fs::read_to_string(dir.join("go.mod"))?);
@@ -309,33 +369,6 @@ fn severity_rank(s: &str) -> u8 {
     }
 }
 
-/// Whether the default branch requires status checks (classic protection or rulesets).
-async fn has_required_checks(gh: &GitHub, repo: &Repo) -> bool {
-    let b = &repo.default_branch;
-    if let Ok(Some(v)) = gh.get_opt::<Value>(&format!("/repos/{}/branches/{b}/protection/required_status_checks", repo.full_name)).await {
-        let n = v["checks"].as_array().map(Vec::len).unwrap_or(0) + v["contexts"].as_array().map(Vec::len).unwrap_or(0);
-        if n > 0 {
-            return true;
-        }
-    }
-    if let Ok(Some(Value::Array(rules))) = gh.get_opt::<Value>(&format!("/repos/{}/rules/branches/{b}", repo.full_name)).await {
-        return rules.iter().any(|r| r["type"] == "required_status_checks");
-    }
-    false
-}
-
-async fn enable_auto_merge(gh: &GitHub, pr_node_id: &str) -> Result<()> {
-    let q = "mutation($id: ID!, $m: PullRequestMergeMethod!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $m}) { clientMutationId } }";
-    let mut last = None;
-    for m in ["SQUASH", "MERGE", "REBASE"] {
-        match gh.graphql(q, json!({"id": pr_node_id, "m": m})).await {
-            Ok(_) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap())
-}
-
 async fn disable_auto_merge(gh: &GitHub, pr: &Value) -> Result<()> {
     if pr["auto_merge"].is_object() {
         let q = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
@@ -361,13 +394,6 @@ async fn assign_review(gh: &GitHub, repo: &str, pr: &Value, cfg: &FixCfg) -> Res
     Ok(())
 }
 
-/// Delegate to Dependabot where we cannot fix ourselves.
-async fn enable_dependabot(gh: &GitHub, repo: &str) -> bool {
-    let a = gh.put_status(&format!("/repos/{repo}/vulnerability-alerts")).await;
-    let b = gh.put_status(&format!("/repos/{repo}/automated-security-fixes")).await;
-    matches!((a, b), (Ok(x), Ok(y)) if x.is_success() && y.is_success())
-}
-
 fn note_group(state: &mut State, key: &str, note: String) {
     for t in state.group_mut(key) {
         if t.status != Status::Resolved {
@@ -382,8 +408,8 @@ const APP_TRAILER: &str = "Vuln-Sentinel-Pushed-By: app";
 
 /// Whether the rebuilt branch has the same tree as the remote fix branch, and the
 /// remote head was pushed by the App (carries the trailer).
-async fn same_as_remote_app_push(dir: &Path, branch: &str) -> bool {
-    if sh(dir, "git", &["fetch", "--quiet", "--depth", "1", "origin", branch]).await.is_err() {
+async fn same_as_remote_app_push(dir: &Path, remote: &str, branch: &str, auth: &[(&str, String)]) -> bool {
+    if sh_env(dir, "git", &["fetch", "--quiet", "--depth", "1", remote, branch], auth).await.is_err() {
         return false;
     }
     let tree = |r: &'static str| async move { sh(dir, "git", &["rev-parse", r]).await.map(|s| s.trim().to_string()) };
@@ -435,15 +461,9 @@ pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, 
         }
         let (mut groups, unfixable) = groups_for(name, &refs, cfg.max_attempts);
         groups.truncate(cfg.max_groups_per_repo);
-        if !unfixable.is_empty() && !cfg.dry_run {
-            let ok = enable_dependabot(gh, name).await;
-            stats.dependabot_enabled += ok as usize;
+        if !cfg.dry_run {
             for k in &unfixable {
-                note_group(
-                    state,
-                    k,
-                    "No fixed release is published yet; Dependabot security updates enabled to pick one up automatically.".into(),
-                );
+                note_group(state, k, "No fixed release is published yet.".into());
             }
         }
         if groups.is_empty() {
@@ -486,18 +506,18 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         gh.post(&format!("/repos/{name}/issues/{n}/comments"), &json!({"body": note})).await?;
         gh.patch(&format!("/repos/{name}/pulls/{n}"), &json!({"state": "closed"})).await?;
     }
-    // Cancel server-side auto-merge before pushing updates to an existing PR.
-    if !cfg.auto_merge {
-        if let Some(pr) = &existing {
-            disable_auto_merge(gh, pr).await?;
-        }
+    // Server-side auto-merge would not wait for the required reviewers.
+    if let Some(pr) = &existing {
+        disable_auto_merge(gh, pr).await?;
     }
     // Always rebuild the fix branch from the default branch and re-apply every fix, so
     // the App is the branch's only pusher: an approval from the owner counts only when
     // someone else pushed last, and old branches carry commits pushed with a personal token.
     let base = repo.default_branch.as_str();
-    let url = format!("https://x-access-token:{}@github.com/{name}.git", gh.token());
-    sh(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()]).await?;
+    // Fetch and push name the URL: a fixer could repoint `origin`.
+    let url = format!("https://github.com/{name}.git");
+    let auth = git_auth(gh.token());
+    sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()], &auth).await?;
     sh(&dir, "git", &["config", "user.name", "vuln-sentinel[bot]"]).await?;
     sh(&dir, "git", &["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"]).await?;
     sh(&dir, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
@@ -583,11 +603,12 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         }
         return Ok(());
     }
-    if existing.is_some() && same_as_remote_app_push(&dir, &cfg.branch).await {
+    if existing.is_some() && same_as_remote_app_push(&dir, &url, &cfg.branch, &auth).await {
         // Unchanged and last pushed by the App: pushing again would only dismiss approvals.
         tracing::info!("{name}: fix branch unchanged; not pushing");
     } else {
-        sh(&dir, "git", &["push", "--quiet", "--force", "origin", &cfg.branch]).await?;
+        let refspec = format!("refs/heads/{0}:refs/heads/{0}", cfg.branch);
+        sh_env(&dir, "git", &["push", "--quiet", "--force", &url, &refspec], &auth).await?;
     }
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -608,17 +629,7 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     };
     let number = pr["number"].as_u64().unwrap_or(0);
     let _ = gh.post(&format!("/repos/{name}/issues/{number}/labels"), &json!({"labels": [crate::ticket::LABEL, "security"]})).await;
-    let mut auto = cfg.auto_merge && pr["auto_merge"].is_object();
-    if !auto && cfg.auto_merge && has_required_checks(gh, repo).await {
-        match enable_auto_merge(gh, pr["node_id"].as_str().unwrap_or_default()).await {
-            Ok(()) => {
-                auto = true;
-                stats.auto_merge_enabled += 1;
-            }
-            Err(e) => tracing::warn!("auto-merge {name}#{number}: {e:#}"),
-        }
-    }
-    let pr_ref = PrRef { number, url: pr["html_url"].as_str().unwrap_or_default().to_string(), auto_merge: auto };
+    let pr_ref = PrRef { number, url: pr["html_url"].as_str().unwrap_or_default().to_string(), auto_merge: false };
     for t in state.findings.values_mut() {
         if &t.finding.repo == name && t.status == Status::FixProposed && !fixed.iter().any(|(k, f)| *k == t.group() && *f == t.finding.file)
         {
@@ -635,14 +646,14 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             }
         }
     }
-    let (title, body) = pr_text(state, name, number, auto, cfg.auto_merge);
+    let (title, body) = pr_text(state, name, number, cfg.auto_merge);
     gh.patch(&format!("/repos/{name}/pulls/{number}"), &json!({"title": title, "body": body})).await?;
     assign_review(gh, name, &pr, cfg).await?;
     Ok(())
 }
 
 /// PR title/body listing everything the PR currently fixes.
-fn pr_text(state: &State, repo: &str, number: u64, auto: bool, auto_merge: bool) -> (String, String) {
+fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool) -> (String, String) {
     let mut rows: BTreeMap<String, (String, String, String, usize, Option<u64>)> = BTreeMap::new();
     for t in state.findings.values() {
         if t.finding.repo != repo || t.status != Status::FixProposed || t.pr.as_ref().map(|p| p.number) != Some(number) {
@@ -670,10 +681,8 @@ fn pr_text(state: &State, repo: &str, number: u64, auto: bool, auto_merge: bool)
             let _ = writeln!(body, "Related issue: #{n} (closed after a clean default-branch scan).");
         }
     }
-    body.push_str(if auto {
-        "\nAuto-merge is enabled: this PR merges once the required checks pass."
-    } else if auto_merge {
-        "\nvuln-sentinel merges this PR once all CI checks pass. If the repository has no CI, it waits for a manual merge."
+    body.push_str(if auto_merge {
+        "\nvuln-sentinel merges this PR only after every requested reviewer approved the current commit and all CI checks pass."
     } else {
         "\nAutomatic merging is disabled. Review and merge this PR manually."
     });
@@ -682,17 +691,34 @@ fn pr_text(state: &State, repo: &str, number: u64, auto: bool, auto_merge: bool)
     (format!("fix(security): upgrade {n} vulnerable dependenc{}", if n == 1 { "y" } else { "ies" }), body)
 }
 
-/// For open fix PRs: merge when CI is green (repos without required checks),
-/// and return findings to `Open` when a PR was closed without merging.
+/// Whether every required reviewer's latest verdict approves `sha`. With no
+/// required reviewer configured there is no approval, so nothing is merged.
+async fn approved(gh: &GitHub, repo: &str, number: u64, sha: &str, reviewers: &[String]) -> Result<bool> {
+    if reviewers.is_empty() {
+        return Ok(false);
+    }
+    let reviews = gh.paginate_all(&format!("/repos/{repo}/pulls/{number}/reviews?per_page=100"), None, 20).await?;
+    Ok(reviewers.iter().all(|login| {
+        reviews
+            .iter()
+            .rev()
+            .filter(|r| r["user"]["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(login)))
+            .find(|r| matches!(r["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")))
+            .is_some_and(|r| r["state"] == "APPROVED" && r["commit_id"] == sha)
+    }))
+}
+
+/// For open fix PRs: merge approved ones with green CI when asked to, and
+/// return findings to `Open` when a PR was closed without merging.
 pub async fn advance_prs(gh: &GitHub, state: &mut State, cfg: &FixCfg) -> Result<FixStats> {
     let mut stats = FixStats::default();
-    let mut prs: BTreeMap<(String, u64), bool> = BTreeMap::new();
+    let mut prs: BTreeSet<(String, u64)> = BTreeSet::new();
     for t in state.unresolved().filter(|t| t.status == Status::FixProposed) {
         if let Some(p) = &t.pr {
-            prs.insert((t.finding.repo.clone(), p.number), p.auto_merge);
+            prs.insert((t.finding.repo.clone(), p.number));
         }
     }
-    for ((repo, number), auto) in prs {
+    for (repo, number) in prs {
         let pr: Value = match gh.get_opt(&format!("/repos/{repo}/pulls/{number}")).await? {
             Some(p) => p,
             None => continue,
@@ -708,7 +734,7 @@ pub async fn advance_prs(gh: &GitHub, state: &mut State, cfg: &FixCfg) -> Result
             }
             continue;
         }
-        if !cfg.auto_merge && !cfg.dry_run && pr["state"] == "open" {
+        if !cfg.dry_run && pr["state"] == "open" {
             disable_auto_merge(gh, &pr).await?;
             for t in state.findings.values_mut().filter(|t| t.finding.repo == repo) {
                 if let Some(p) = t.pr.as_mut().filter(|p| p.number == number) {
@@ -716,7 +742,7 @@ pub async fn advance_prs(gh: &GitHub, state: &mut State, cfg: &FixCfg) -> Result
                 }
             }
         }
-        if merged || auto || !cfg.auto_merge || cfg.dry_run {
+        if merged || !cfg.auto_merge || cfg.dry_run {
             continue;
         }
         let sha = pr["head"]["sha"].as_str().unwrap_or_default();
@@ -731,7 +757,7 @@ pub async fn advance_prs(gh: &GitHub, state: &mut State, cfg: &FixCfg) -> Result
             }
             continue;
         }
-        if pr["mergeable"] == false {
+        if pr["mergeable"] == false || !approved(gh, &repo, number, sha, &cfg.reviewers).await? {
             continue;
         }
         for method in ["squash", "merge", "rebase"] {
@@ -821,15 +847,15 @@ mod tests {
         // Pushed with a personal token: same tree, but no trailer -> must re-push.
         git(&work, &["commit", "-q", "-m", "fix(deps): bump x"]);
         git(&work, &["push", "-q", "origin", "HEAD:refs/heads/fix"]);
-        assert!(!same_as_remote_app_push(&work, "fix").await);
+        assert!(!same_as_remote_app_push(&work, "origin", "fix", &[]).await);
         // Pushed by the App with the same tree -> skip, so approvals are not dismissed.
         git(&work, &["commit", "-q", "--amend", "-m", &format!("fix(deps): bump x\n\n{APP_TRAILER}")]);
         git(&work, &["push", "-q", "-f", "origin", "HEAD:refs/heads/fix"]);
-        assert!(same_as_remote_app_push(&work, "fix").await);
+        assert!(same_as_remote_app_push(&work, "origin", "fix", &[]).await);
         // Tree changed -> push.
         std::fs::write(work.join("go.mod"), "module m\n\ngo 1.25\n").unwrap();
         git(&work, &["commit", "-qam", &format!("fix(deps): bump y\n\n{APP_TRAILER}")]);
-        assert!(!same_as_remote_app_push(&work, "fix").await);
+        assert!(!same_as_remote_app_push(&work, "origin", "fix", &[]).await);
     }
 
     #[test]
@@ -921,7 +947,7 @@ mod tests {
             assert_eq!(advance_prs(&gh, &mut state, &cfg).await.unwrap().merged, 0);
             assert_eq!(finish().len(), 1);
         }
-        let (_, body) = pr_text(&state, "org/repo", 1, false, false);
+        let (_, body) = pr_text(&state, "org/repo", 1, false);
         assert!(body.contains("Review and merge this PR manually."));
 
         cfg.assignees = vec!["dennislee928".into()];
@@ -939,7 +965,7 @@ mod tests {
 
         state.findings.get_mut("test").unwrap().issue =
             Some(crate::state::IssueRef { repo: "org/repo".into(), number: 10, url: String::new(), body_hash: 0, open: true });
-        let (_, body) = pr_text(&state, "org/repo", 1, false, false);
+        let (_, body) = pr_text(&state, "org/repo", 1, false);
         assert!(body.contains("Related issue: #10"));
         assert!(!body.contains("Closes #10"));
 
@@ -962,6 +988,92 @@ mod tests {
         .into();
         assert_eq!(run(&gh, &mut state, &repos, &cfg).await.unwrap().repos_attempted, 0);
         assert!(finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fixers_see_no_token_and_git_runs_no_hook() {
+        std::env::set_var("VS_TEST_FAKE_SECRET", "s3cret");
+        let dir = tempfile::tempdir().unwrap();
+        let env = sh(dir.path(), "env", &[]).await.unwrap();
+        assert!(env.contains("PATH=") && !env.contains("s3cret"), "{env}");
+
+        sh(dir.path(), "git", &["init", "-q"]).await.unwrap();
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"];
+        sh(dir.path(), "git", &commit).await.unwrap();
+
+        let auth = git_auth("ghs_token");
+        assert!(auth.iter().all(|(_, v)| !v.contains("ghs_token")));
+        assert!(!std::fs::read_to_string(dir.path().join(".git/config")).unwrap().contains("extraheader"));
+    }
+
+    fn cfg(auto_merge: bool, reviewers: &[&str]) -> FixCfg {
+        FixCfg {
+            dry_run: false,
+            auto_merge,
+            merge_without_checks: true,
+            reviewers: reviewers.iter().map(|s| s.to_string()).collect(),
+            assignees: vec![],
+            packages: vec![],
+            max_repos: 1,
+            max_attempts: 1,
+            max_groups_per_repo: 1,
+            workdir: PathBuf::new(),
+            branch: "fix".into(),
+            bot_authored_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn merges_only_after_the_required_reviewer_approved_the_head() {
+        let mut t = tracked("o/r", Status::FixProposed, 1);
+        t.pr = Some(PrRef { number: 1, url: String::new(), auto_merge: false });
+        let mut state = State::default();
+        state.findings.insert("k".into(), t);
+        let pr = json_response(r#"{"state":"open","merged":false,"auto_merge":null,"head":{"sha":"abc"}}"#, "");
+        let checks = [json_response(r#"{"check_runs":[]}"#, ""), json_response(r#"{"statuses":[]}"#, "")];
+        let review = |state: &str, sha: &str| format!(r#"{{"user":{{"login":"owner"}},"state":"{state}","commit_id":"{sha}"}}"#);
+        for (reviewers, reviews, merged) in [
+            (vec![], None, 0),
+            (vec!["owner"], Some(vec![]), 0),
+            (vec!["owner"], Some(vec![review("APPROVED", "old")]), 0),
+            (vec!["owner"], Some(vec![review("APPROVED", "abc"), review("CHANGES_REQUESTED", "abc")]), 0),
+            (vec!["owner"], Some(vec![review("APPROVED", "abc")]), 1),
+        ] {
+            let mut responses = vec![pr.clone(), checks[0].clone(), checks[1].clone()];
+            if let Some(r) = &reviews {
+                responses.push(json_response(&format!("[{}]", r.join(",")), ""));
+            }
+            if merged == 1 {
+                responses.extend([json_response("{}", ""), json_response("{}", "")]);
+            }
+            let (gh, finish) = mock(responses);
+            assert_eq!(advance_prs(&gh, &mut state, &cfg(true, &reviewers)).await.unwrap().merged, merged, "{reviews:?}");
+            assert_eq!(finish().iter().any(|r| r.contains("/pulls/1/merge")), merged == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unfixable_findings_change_no_repository_setting() {
+        let mut t = tracked("o/r", Status::Open, 0);
+        t.finding.fixed = None;
+        let mut state = State::default();
+        state.findings.insert("k".into(), t);
+        let repo = Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        };
+        let (gh, finish) = mock(vec![]);
+        run(&gh, &mut state, &[("o/r".into(), repo)].into(), &cfg(false, &[])).await.unwrap();
+        assert!(finish().is_empty());
+        assert_eq!(state.findings["k"].note.as_deref(), Some("No fixed release is published yet."));
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub(crate) async fn list_with_mode(gh: &GitHub, f: &RepoFilter, mode: &str) -> R
                 default_branch: r["default_branch"].as_str().unwrap_or("main").to_string(),
                 archived: r["archived"].as_bool().unwrap_or(false),
                 fork: r["fork"].as_bool().unwrap_or(false),
-                private: r["private"].as_bool().unwrap_or(true),
+                private: !is_public(r),
                 has_issues: r["has_issues"].as_bool().unwrap_or(true),
                 can_push: if mode == "app" { None } else { r["permissions"]["push"].as_bool() },
             })
@@ -68,9 +68,25 @@ fn repository_endpoint(mode: &str) -> Result<(&'static str, Option<&'static str>
     }
 }
 
+/// Public only when GitHub says so; anything unknown counts as private.
+pub fn is_public(repo: &serde_json::Value) -> bool {
+    repo["private"] == false && repo.get("visibility").is_none_or(|v| v == "public")
+}
+
+/// Current visibility of one repository. A repository the token cannot see is
+/// not public. The error does not name the repository.
+pub async fn is_public_repo(gh: &GitHub, name: &str) -> Result<bool> {
+    match gh.get_opt::<serde_json::Value>(&format!("/repos/{name}")).await {
+        Ok(repo) => Ok(repo.as_ref().is_some_and(is_public)),
+        Err(e) if ["HTTP 403", "HTTP 451"].iter().any(|s| e.to_string().contains(s)) => Ok(false),
+        Err(_) => bail!("cannot check the visibility of a repository; stopping so that nothing private is written"),
+    }
+}
+
 fn keep(r: &Repo, f: &RepoFilter) -> bool {
     let owner = r.full_name.split('/').next().unwrap_or_default();
-    (f.include_archived || !r.archived)
+    !r.private
+        && (f.include_archived || !r.archived)
         && (f.include_forks || !r.fork)
         && (f.owners.is_empty() || f.owners.iter().any(|o| o.eq_ignore_ascii_case(owner)))
         && (f.only.is_empty() || f.only.iter().any(|o| o.eq_ignore_ascii_case(&r.full_name)))
@@ -84,12 +100,12 @@ mod tests {
 
     #[tokio::test]
     async fn app_envelope_pagination_and_pat_array() {
-        let first = r#"{"repositories":[{"full_name":"org/b"}]}"#;
-        let second = r#"{"repositories":[{"full_name":"org/a","permissions":{"admin":false,"push":false,"pull":false}}]}"#;
+        let first = r#"{"repositories":[{"full_name":"org/b","private":false},{"full_name":"org/hidden","private":true},{"full_name":"org/unknown"}]}"#;
+        let second = r#"{"repositories":[{"full_name":"org/a","private":false,"permissions":{"admin":false,"push":false,"pull":false}}]}"#;
         let (gh, finish) = mock(vec![
             json_response(first, "Link: <{base}/installation/repositories?per_page=100&page=2>; rel=\"next\"\r\n"),
             json_response(second, ""),
-            json_response(r#"[{"full_name":"user/a","permissions":{"admin":false,"push":true}}]"#, ""),
+            json_response(r#"[{"full_name":"user/a","private":false,"permissions":{"admin":false,"push":true}}]"#, ""),
         ]);
         let repos = list_with_mode(&gh, &RepoFilter::default(), "app").await.unwrap();
         assert_eq!(repos.iter().map(|r| r.full_name.as_str()).collect::<Vec<_>>(), ["org/a", "org/b"]);
