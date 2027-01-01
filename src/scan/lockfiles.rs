@@ -1,5 +1,6 @@
 //! Dependency extraction from lockfiles and pinned manifests.
 use crate::model::Dep;
+use anyhow::Result;
 use serde_json::Value;
 
 /// Returns the parser ecosystem for a path, if we understand that file.
@@ -25,19 +26,21 @@ pub fn kind(path: &str) -> Option<&'static str> {
     })
 }
 
-pub fn parse(path: &str, content: &str) -> Vec<Dep> {
-    let Some(k) = kind(path) else { return vec![] };
+/// Parse a dependency file. A file that cannot be parsed is an error, never an
+/// empty list: an empty list would close every finding recorded for it.
+pub fn parse(path: &str, content: &str) -> Result<Vec<Dep>> {
+    let Some(k) = kind(path) else { return Ok(vec![]) };
     let raw: Vec<(&str, String, String)> = match k {
-        "cargo" => toml_packages(content, true).into_iter().map(|(n, v)| ("crates.io", n, v)).collect(),
-        "poetry" | "uv" => toml_packages(content, false).into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
-        "npm" => npm(content).into_iter().map(|(n, v)| ("npm", n, v)).collect(),
+        "cargo" => toml_packages(content, true)?.into_iter().map(|(n, v)| ("crates.io", n, v)).collect(),
+        "poetry" | "uv" => toml_packages(content, false)?.into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
+        "npm" => npm(content)?.into_iter().map(|(n, v)| ("npm", n, v)).collect(),
         "yarn" => yarn(content).into_iter().map(|(n, v)| ("npm", n, v)).collect(),
         "pnpm" => pnpm(content).into_iter().map(|(n, v)| ("npm", n, v)).collect(),
         "go" => gomod(content).into_iter().map(|(n, v)| ("Go", n, v)).collect(),
-        "pipfile" => pipfile(content).into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
+        "pipfile" => pipfile(content)?.into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
         "requirements" => requirements(content).into_iter().map(|(n, v)| ("PyPI", n, v)).collect(),
         "bundler" => gemfile(content).into_iter().map(|(n, v)| ("RubyGems", n, v)).collect(),
-        "composer" => composer(content).into_iter().map(|(n, v)| ("Packagist", n, v)).collect(),
+        "composer" => composer(content)?.into_iter().map(|(n, v)| ("Packagist", n, v)).collect(),
         "pub" => pubspec(content).into_iter().map(|(n, v)| ("Pub", n, v)).collect(),
         _ => vec![],
     };
@@ -48,12 +51,12 @@ pub fn parse(path: &str, content: &str) -> Vec<Dep> {
         .collect();
     deps.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     deps.dedup();
-    deps
+    Ok(deps)
 }
 
-fn toml_packages(content: &str, registry_only: bool) -> Vec<(String, String)> {
-    let Ok(v) = content.parse::<toml::Table>() else { return vec![] };
-    v.get("package")
+fn toml_packages(content: &str, registry_only: bool) -> Result<Vec<(String, String)>> {
+    let v = content.parse::<toml::Table>()?;
+    Ok(v.get("package")
         .and_then(|p| p.as_array())
         .into_iter()
         .flatten()
@@ -63,11 +66,11 @@ fn toml_packages(content: &str, registry_only: bool) -> Vec<(String, String)> {
             !p.get("source").and_then(|s| s.as_table()).map(|t| t.contains_key("editable") || t.contains_key("virtual")).unwrap_or(false)
         })
         .filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p.get("version")?.as_str()?.to_string())))
-        .collect()
+        .collect())
 }
 
-fn npm(content: &str) -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<Value>(content) else { return vec![] };
+fn npm(content: &str) -> Result<Vec<(String, String)>> {
+    let v: Value = serde_json::from_str(content)?;
     let mut out = Vec::new();
     if let Some(pkgs) = v["packages"].as_object() {
         for (path, p) in pkgs {
@@ -91,7 +94,7 @@ fn npm(content: &str) -> Vec<(String, String)> {
         }
         walk(&v["dependencies"], &mut out);
     }
-    out
+    Ok(out)
 }
 
 /// Split `@scope/name@range` / `name@npm:x@range` into the package name.
@@ -135,7 +138,9 @@ fn pnpm(content: &str) -> Vec<(String, String)> {
         if !in_packages || !line.starts_with("  ") || line.starts_with("   ") {
             continue;
         }
-        let key = line.trim().trim_end_matches(':').trim_matches(|c| c == '\'' || c == '"');
+        let key = line.trim();
+        let key = key.strip_suffix("{}").unwrap_or(key).trim_end(); // snapshots: `'name@1.0.0': {}`
+        let key = key.trim_end_matches(':').trim_matches(|c| c == '\'' || c == '"');
         let key = key.split('(').next().unwrap_or(key); // peer suffixes: name@1.0.0(react@18)
         let key = key.strip_prefix('/').unwrap_or(key);
         // v6+: name@ver, v5: name/ver
@@ -152,37 +157,60 @@ fn pnpm(content: &str) -> Vec<(String, String)> {
     out
 }
 
-fn gomod(content: &str) -> Vec<(String, String)> {
+/// The lines of one go.mod directive, both `name x` and `name ( x )` forms.
+fn go_lines<'a>(content: &'a str, directive: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut in_block = false;
     for line in content.lines() {
         let l = line.split("//").next().unwrap_or("").trim();
-        if l.starts_with("require (") {
-            in_block = true;
-            continue;
-        }
-        if in_block && l == ")" {
-            in_block = false;
-            continue;
-        }
-        let spec = if in_block { Some(l) } else { l.strip_prefix("require ") };
-        if let Some(s) = spec {
-            let mut it = s.split_whitespace();
-            if let (Some(m), Some(v)) = (it.next(), it.next()) {
-                out.push((m.to_string(), v.trim_end_matches("+incompatible").to_string()));
+        if in_block {
+            if l == ")" {
+                in_block = false;
+            } else if !l.is_empty() {
+                out.push(l);
+            }
+        } else if let Some(rest) = l.strip_prefix(directive).filter(|r| r.starts_with([' ', '\t', '('])) {
+            match rest.trim() {
+                "(" => in_block = true,
+                spec => out.push(spec),
             }
         }
     }
     out
 }
 
-fn pipfile(content: &str) -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<Value>(content) else { return vec![] };
-    ["default", "develop"]
+/// The modules a build uses: requirements with `replace` directives applied. A
+/// module replaced by a local directory is not a published version.
+fn gomod(content: &str) -> Vec<(String, String)> {
+    let replaces: Vec<(Vec<&str>, Vec<&str>)> = go_lines(content, "replace")
+        .into_iter()
+        .filter_map(|l| l.split_once("=>"))
+        .map(|(a, b)| (a.split_whitespace().collect(), b.split_whitespace().collect()))
+        .collect();
+    go_lines(content, "require")
+        .into_iter()
+        .filter_map(|s| {
+            let mut it = s.split_whitespace();
+            let (m, v) = (it.next()?, it.next()?);
+            let matching = |versioned: bool| {
+                replaces.iter().find(|(old, _)| old.first() == Some(&m) && if versioned { old.get(1) == Some(&v) } else { old.len() == 1 })
+            };
+            let (m, v) = match matching(true).or_else(|| matching(false)) {
+                Some((_, new)) => (*new.first()?, *new.get(1)?),
+                None => (m, v),
+            };
+            Some((m.to_string(), v.trim_end_matches("+incompatible").to_string()))
+        })
+        .collect()
+}
+
+fn pipfile(content: &str) -> Result<Vec<(String, String)>> {
+    let v: Value = serde_json::from_str(content)?;
+    Ok(["default", "develop"]
         .iter()
         .flat_map(|s| v[*s].as_object().cloned().unwrap_or_default())
         .filter_map(|(n, d)| Some((n, d["version"].as_str()?.trim_start_matches("==").to_string())))
-        .collect()
+        .collect())
 }
 
 fn requirements(content: &str) -> Vec<(String, String)> {
@@ -192,7 +220,7 @@ fn requirements(content: &str) -> Vec<(String, String)> {
             let l = l.split('#').next()?.split(';').next()?.trim();
             let (name, ver) = l.split_once("==")?;
             let name = name.split('[').next()?.trim();
-            let ver = ver.split([',', ' ']).next()?.trim();
+            let ver = ver.trim_start().split([',', ' ']).next()?.trim();
             (!name.is_empty() && !name.starts_with('-')).then(|| (name.to_string(), ver.to_string()))
         })
         .collect()
@@ -221,14 +249,14 @@ fn gemfile(content: &str) -> Vec<(String, String)> {
     out
 }
 
-fn composer(content: &str) -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<Value>(content) else { return vec![] };
-    ["packages", "packages-dev"]
+fn composer(content: &str) -> Result<Vec<(String, String)>> {
+    let v: Value = serde_json::from_str(content)?;
+    Ok(["packages", "packages-dev"]
         .iter()
         .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
         .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str()?.trim_start_matches('v').to_string())))
         .filter(|(_, v)| !v.starts_with("dev-"))
-        .collect()
+        .collect())
 }
 
 fn pubspec(content: &str) -> Vec<(String, String)> {
@@ -260,7 +288,7 @@ mod tests {
     use super::*;
 
     fn names(path: &str, content: &str) -> Vec<String> {
-        parse(path, content).into_iter().map(|d| format!("{}@{}", d.name, d.version)).collect()
+        parse(path, content).unwrap().into_iter().map(|d| format!("{}@{}", d.name, d.version)).collect()
     }
 
     #[test]
@@ -307,6 +335,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(names("pnpm-lock.yaml", c), vec!["@types/node@20.1.0", "lodash@4.17.20", "react-dom@18.2.0"]);
         let v5 = "packages:\n  /lodash/4.17.20:\n    resolution: {}\n  /@scope/pkg/1.0.0_react@18:\n    dev: false\n";
         assert_eq!(names("pnpm-lock.yaml", v5), vec!["@scope/pkg@1.0.0", "lodash@4.17.20"]);
+    }
+
+    #[test]
+    fn unparseable_files_are_errors() {
+        for path in ["Cargo.lock", "poetry.lock", "uv.lock", "package-lock.json", "Pipfile.lock", "composer.lock"] {
+            assert!(parse(path, "<<<<<<< HEAD {").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn pnpm_snapshot_keys_with_empty_maps() {
+        let c = "snapshots:\n\n  '@xmldom/xmldom@0.9.10': {}\n\n  lodash@4.17.20: {}\n";
+        assert_eq!(names("pnpm-lock.yaml", c), vec!["@xmldom/xmldom@0.9.10", "lodash@4.17.20"]);
+    }
+
+    #[test]
+    fn go_mod_replacements() {
+        let c = "module x\n\nrequire (\n\tgolang.org/x/net v0.23.0\n\texample.com/a v1.0.0\n\texample.com/b v1.0.0\n\texample.com/c v1.0.0\n)\n\nreplace golang.org/x/net => golang.org/x/net v0.17.0\n\nreplace (\n\texample.com/a v1.0.0 => example.com/fork v1.1.0\n\texample.com/b => ../b\n\texample.com/c v0.9.0 => example.com/fork-c v2.0.0\n)\n";
+        assert_eq!(names("go.mod", c), vec!["example.com/c@v1.0.0", "example.com/fork@v1.1.0", "golang.org/x/net@v0.17.0"]);
+    }
+
+    #[test]
+    fn spaces_around_a_pin() {
+        assert_eq!(names("requirements.txt", "Django == 4.2.1 ; python_version>'3'\n"), vec!["Django@4.2.1"]);
     }
 
     #[test]
