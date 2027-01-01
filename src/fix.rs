@@ -115,7 +115,6 @@ fn lines_in(root: &Path, file: &str, g: &Group) -> BTreeSet<String> {
 /// repository controls, so tokens and runner credentials must not be visible.
 const INHERITED_ENV: &[&str] = &[
     "PATH",
-    "HOME",
     "USER",
     "LOGNAME",
     "SHELL",
@@ -125,17 +124,12 @@ const INHERITED_ENV: &[&str] = &[
     "TMPDIR",
     "TMP",
     "TEMP",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
     "RUSTUP_TOOLCHAIN",
     "GOPATH",
     "GOCACHE",
     "GOMODCACHE",
     "GEM_HOME",
     "GEM_PATH",
-    "COMPOSER_HOME",
-    "PUB_CACHE",
-    "COREPACK_HOME",
     "PNPM_HOME",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
@@ -153,10 +147,27 @@ const INHERITED_ENV: &[&str] = &[
 fn git_auth(token: &str) -> Vec<(&'static str, String)> {
     let basic = STANDARD.encode(format!("x-access-token:{token}"));
     vec![
-        ("GIT_CONFIG_COUNT", "1".into()),
-        ("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader".into()),
-        ("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}")),
+        ("GIT_CONFIG_COUNT", "2".into()),
+        ("GIT_CONFIG_KEY_1", "http.https://github.com/.extraheader".into()),
+        ("GIT_CONFIG_VALUE_1", format!("AUTHORIZATION: basic {basic}")),
     ]
+}
+
+/// Applied to every subprocess, so that git started by a package manager also
+/// has no credential helper, whatever the system's git config says. This is
+/// entry 0 of the list; [`git_auth`] adds entry 1.
+const NO_CREDENTIAL_HELPER: [(&str, &str); 4] = [
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "credential.helper"),
+    ("GIT_CONFIG_VALUE_0", ""),
+    // cargo's built-in git library ignores these variables.
+    ("CARGO_NET_GIT_FETCH_WITH_CLI", "true"),
+];
+
+/// HOME of every subprocess: repository code must not find the owner's settings
+/// or logins there. Emptied before each repository.
+fn fixer_home() -> PathBuf {
+    std::env::temp_dir().join(format!("vuln-sentinel-home-{}", std::process::id()))
 }
 
 async fn sh(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
@@ -167,7 +178,16 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
     tracing::debug!("{}$ {prog} {}", dir.display(), redact(&args.join(" ")));
     let mut cmd = Command::new(prog);
     cmd.env_clear().envs(INHERITED_ENV.iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
+    let home = fixer_home();
+    std::fs::create_dir_all(&home)?;
+    cmd.env("HOME", &home).env("CARGO_HOME", home.join(".cargo")).envs(NO_CREDENTIAL_HELPER);
+    // The Rust toolchain is installed under the real home; it holds no login.
+    let toolchains = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    if let Some(dir) = toolchains.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".rustup"))) {
+        cmd.env("RUSTUP_HOME", dir);
+    }
     if prog == "git" {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         // A fixer may have written hooks or settings into the clone. No credential
         // helper: git erases a stored login when a server rejects a request.
         cmd.args(["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "http.sslVerify=true"]);
@@ -178,7 +198,7 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
     }
     cmd.args(args);
     #[cfg(test)]
-    isolate(cmd.as_std_mut());
+    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     let fut = cmd
         .current_dir(dir)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -208,6 +228,15 @@ fn isolate(cmd: &mut std::process::Command) {
     let home = std::env::temp_dir().join("vuln-sentinel-test-home");
     let _ = std::fs::create_dir_all(&home);
     cmd.env("HOME", home).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+}
+
+/// Git for test fixtures.
+#[cfg(test)]
+fn test_git() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    isolate(&mut cmd);
+    cmd.args(["-c", "credential.helper="]);
+    cmd
 }
 
 /// Strip credentials embedded in clone URLs from tool output.
@@ -309,6 +338,90 @@ pub fn bump_requirements(content: &str, name: &str, target: &str) -> String {
         + if content.ends_with('\n') { "\n" } else { "" }
 }
 
+/// `--ignore-pnpmfile` keeps the repository's `.pnpmfile.cjs` from running.
+const PNPM_INSTALL: [&str; 4] = ["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"];
+
+/// A commit made in the fixers' clone, as data: its message and the manifest and
+/// lock files it changed (`None` = deleted).
+struct Carried {
+    message: String,
+    files: Vec<(String, Option<Vec<u8>>)>,
+}
+
+fn is_manifest(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    lockfiles::kind(path).is_some()
+        || matches!(
+            name,
+            "package.json"
+                | "Cargo.toml"
+                | "go.mod"
+                | "go.sum"
+                | "pyproject.toml"
+                | "Pipfile"
+                | "Gemfile"
+                | "composer.json"
+                | "pubspec.yaml"
+        )
+}
+
+/// `root/path`, refused if the path leaves `root` or any part of it is a link.
+fn plain_path(root: &Path, path: &str) -> Result<PathBuf> {
+    let mut out = root.to_path_buf();
+    for part in Path::new(path).components() {
+        let std::path::Component::Normal(part) = part else { bail!("{path}: not a plain relative path") };
+        out.push(part);
+        if std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("{path}: is or passes through a symbolic link");
+        }
+    }
+    if std::fs::symlink_metadata(&out).is_ok_and(|m| !m.is_file()) {
+        bail!("{path}: not a regular file");
+    }
+    Ok(out)
+}
+
+/// Read the manifest changes of the last commit in the fixers' clone.
+async fn carry(dir: &Path, message: String) -> Result<Carried> {
+    let names = sh(dir, "git", &["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", "HEAD~1", "HEAD"]).await?;
+    let mut files = Vec::new();
+    for path in names.split('\0').filter(|p| !p.is_empty()) {
+        if !is_manifest(path) {
+            tracing::warn!("not carrying {path}: not a manifest or lock file");
+            continue;
+        }
+        let full = plain_path(dir, path)?;
+        let content = if full.exists() { Some(std::fs::read(full)?) } else { None };
+        files.push((path.to_string(), content));
+    }
+    Ok(Carried { message, files })
+}
+
+/// Recreate the commits in a clone no fixer has touched.
+async fn replay(clean: &Path, commits: &[Carried]) -> Result<()> {
+    for c in commits {
+        for (path, content) in &c.files {
+            let full = plain_path(clean, path)?;
+            match content {
+                Some(bytes) => {
+                    std::fs::create_dir_all(full.parent().context("file without a directory")?)?;
+                    std::fs::write(full, bytes)?;
+                }
+                None => std::fs::remove_file(full)?,
+            }
+            sh(clean, "git", &["add", "-A", "--", path]).await?;
+        }
+        sh(clean, "git", &["commit", "-q", "--allow-empty", "-m", &c.message]).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test act as a hostile fixer on the clone the fixers ran in.
+    static AFTER_FIXERS: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Apply one package bump in one lockfile's directory.
 async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()> {
     let path = root.join(file);
@@ -339,7 +452,7 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
         }
         "pnpm" => {
             edit_package_json(&dir.join("package.json"), name, target, line, &["pnpm", "overrides"])?;
-            sh(&dir, "pnpm", &["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"]).await?;
+            sh(&dir, "pnpm", &PNPM_INSTALL).await?;
         }
         "go" => {
             let before = go_directive(&std::fs::read_to_string(dir.join("go.mod"))?);
@@ -626,7 +739,10 @@ pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, 
 async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group>, cfg: &FixCfg, stats: &mut FixStats) -> Result<()> {
     let name = &repo.full_name;
     let dir = cfg.workdir.join(name.replace('/', "__"));
+    let clean = cfg.workdir.join(format!("{}__push", name.replace('/', "__")));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&clean);
+    let _ = std::fs::remove_dir_all(fixer_home());
     std::fs::create_dir_all(&cfg.workdir)?;
     let owner = name.split('/').next().unwrap_or_default();
     let open_prs: Vec<Value> = gh.get(&format!("/repos/{name}/pulls?head={owner}:{}&state=open", cfg.branch)).await?;
@@ -657,14 +773,15 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
             bail!("no rule requires an approving review on {base}; no fix PR opened");
         }
     }
-    // Fetch and push name the URL: a fixer could repoint `origin`.
-    let url = format!("https://github.com/{name}.git");
+    let url = gh.git_url(name);
     let auth = git_auth(gh.token());
     sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &dir.display().to_string()], &auth).await?;
     let (author, email) = commit_identity(cfg.bot_authored_only);
     sh(&dir, "git", &["config", "user.name", author]).await?;
     sh(&dir, "git", &["config", "user.email", email]).await?;
     sh(&dir, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
+    let base_sha = sh(&dir, "git", &["rev-parse", "HEAD"]).await?;
+    let mut commits: Vec<Carried> = Vec::new();
 
     // (group key, line, lockfile) triples that were fixed and committed.
     let mut fixed: Vec<(String, String, String)> = Vec::new();
@@ -691,6 +808,7 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
                 let msg =
                     format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity);
                 sh(&dir, "git", &["commit", "-q", "-m", &msg]).await?;
+                commits.push(carry(&dir, msg).await?);
                 fixed.push((g.key.clone(), g.line.clone(), file.clone()));
             } else {
                 sh(&dir, "git", &["reset", "-q", "--hard"]).await?;
@@ -751,16 +869,31 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
         }
         return Ok(());
     }
-    let mut head = sh(&dir, "git", &["rev-parse", "HEAD"]).await?.trim().to_string();
-    if existing.is_some() && same_as_remote_app_push(&dir, &url, &cfg.branch, &auth).await {
+    #[cfg(test)]
+    if let Some(act) = AFTER_FIXERS.get() {
+        act(&dir);
+    }
+    // The token is used only in a clone whose settings no fixer could change.
+    let target = clean.display().to_string();
+    sh_env(&cfg.workdir, "git", &["clone", "--quiet", "--depth", "1", "--branch", base, &url, &target], &auth).await?;
+    if sh(&clean, "git", &["rev-parse", "HEAD"]).await? != base_sha {
+        bail!("{base} moved during the run; trying again next time");
+    }
+    sh(&clean, "git", &["config", "user.name", author]).await?;
+    sh(&clean, "git", &["config", "user.email", email]).await?;
+    sh(&clean, "git", &["checkout", "-q", "-B", &cfg.branch]).await?;
+    replay(&clean, &commits).await?;
+    let mut head = sh(&clean, "git", &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if existing.is_some() && same_as_remote_app_push(&clean, &url, &cfg.branch, &auth).await {
         // Unchanged and last pushed by the App: pushing again would only dismiss approvals.
         tracing::info!("{name}: fix branch unchanged; not pushing");
         head = existing.as_ref().and_then(|p| p["head"]["sha"].as_str()).unwrap_or_default().to_string();
     } else {
         let refspec = format!("refs/heads/{0}:refs/heads/{0}", cfg.branch);
-        sh_env(&dir, "git", &["push", "--quiet", "--force", &url, &refspec], &auth).await?;
+        sh_env(&clean, "git", &["push", "--quiet", "--force", &url, &refspec], &auth).await?;
     }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&clean);
 
     let pr: Value = match existing {
         Some(p) => {
@@ -1003,8 +1136,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (remote, work) = (tmp.path().join("remote.git"), tmp.path().join("work"));
         let git = |dir: &Path, args: &[&str]| {
-            let mut cmd = std::process::Command::new("git");
-            isolate(&mut cmd);
+            let mut cmd = test_git();
             let ok = cmd.args(args).current_dir(dir).status().unwrap().success();
             assert!(ok, "git {args:?}");
         };
@@ -1169,6 +1301,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = sh(dir.path(), "env", &[]).await.unwrap();
         assert!(env.contains("PATH=") && !env.contains("s3cret"), "{env}");
+        let real_home = std::env::var("HOME").unwrap();
+        assert!(!env.lines().any(|l| l == format!("HOME={real_home}") || l.starts_with("COMPOSER_HOME=")), "{env}");
+        assert!(env.contains(&format!("HOME={}", fixer_home().display())) && env.contains("CARGO_HOME="), "{env}");
+        assert!(env.contains("YARN_IGNORE_PATH=1") && env.contains("YARN_ENABLE_SCRIPTS=false"), "{env}");
+        assert!(PNPM_INSTALL.contains(&"--ignore-pnpmfile"));
 
         sh(dir.path(), "git", &["init", "-q"]).await.unwrap();
         let hook = dir.path().join(".git/hooks/pre-commit");
@@ -1180,6 +1317,15 @@ mod tests {
         assert_eq!(helpers.lines().last(), Some(""), "{helpers}");
         let e = sh(dir.path(), "git", &["ls-remote", "https://github.com/o/r.git"]).await.unwrap_err().to_string();
         assert!(e.contains("not allowed"), "{e}");
+
+        // Git started by a fixer (npm, cargo, go, ...) gets no `-c` from us.
+        let get = "git config --get-all credential.helper";
+        let nested = sh(dir.path(), "sh", &["-c", get]).await.unwrap();
+        assert_eq!(nested.lines().last(), Some(""), "{nested}");
+        let authed = sh_env(dir.path(), "sh", &["-c", get], &git_auth("t")).await.unwrap();
+        assert_eq!(authed.lines().last(), Some(""), "{authed}");
+        let helper = test_git().current_dir(dir.path()).args(["config", "--get-all", "credential.helper"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&helper.stdout).lines().last(), Some(""));
 
         let auth = git_auth("ghs_token");
         assert!(auth.iter().all(|(_, v)| !v.contains("ghs_token")));
@@ -1228,8 +1374,124 @@ mod tests {
             }
             let (gh, finish) = mock(responses);
             assert_eq!(advance_prs(&gh, &mut state, &cfg(true, &reviewers)).await.unwrap().merged, merged, "{reviews:?}");
-            assert_eq!(finish().iter().any(|r| r.contains("/pulls/1/merge")), merged == 1);
+            let requests = finish();
+            let merge = requests.iter().find(|r| r.contains("/pulls/1/merge"));
+            assert_eq!(merge.is_some(), merged == 1);
+            // The merge is pinned to the commit that was approved.
+            assert!(merge.is_none_or(|r| r.contains(r#""sha":"abc""#)), "{merge:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn dry_runs_neither_fix_nor_merge() {
+        let mut open = tracked("o/r", Status::Open, 0);
+        open.finding.package = "q".into();
+        let mut proposed = tracked("o/r", Status::FixProposed, 0);
+        proposed.pr = Some(PrRef { number: 1, url: String::new(), auto_merge: false });
+        let mut state = State::default();
+        state.findings.insert("a".into(), open);
+        state.findings.insert("b".into(), proposed);
+        let dry = FixCfg { dry_run: true, ..cfg(true, &["owner"]) };
+        let repo = Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        };
+        let (gh, finish) = mock(vec![json_response(r#"{"state":"open","merged":false,"auto_merge":null,"head":{"sha":"abc"}}"#, "")]);
+        run(&gh, &mut state, &[("o/r".into(), repo)].into(), &dry).await.unwrap();
+        assert_eq!(advance_prs(&gh, &mut state, &dry).await.unwrap().merged, 0);
+        assert_eq!(finish().len(), 1);
+        assert!(state.findings.values().all(|t| t.fix_attempts == 0));
+    }
+
+    /// A hostile fixer: repoints the remote through a command transport and
+    /// records whether the token was stored.
+    fn sabotage(dir: &Path) {
+        let config = dir.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("test-token") && !text.contains("extraheader"), "{text}");
+        let origin = text.lines().find_map(|l| l.trim().strip_prefix("url = ")).unwrap().to_string();
+        let marker = dir.parent().unwrap().join("stolen");
+        let base = origin.trim_end_matches("o/r.git");
+        text.push_str(&format!(
+            "[protocol \"ext\"]\n\tallow = always\n[url \"ext::sh -c touch% {} \"]\n\tinsteadOf = {base}\n",
+            marker.display()
+        ));
+        std::fs::write(config, text).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_token_is_pushed_from_a_clone_no_fixer_touched() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, seed, work) = (root.path().join("o/r.git"), root.path().join("seed"), root.path().join("work"));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = test_git().args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&remote, &["init", "-q", "--bare"]);
+        git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&seed, &["init", "-q"]);
+        git(&seed, &["checkout", "-q", "-b", "main"]);
+        std::fs::write(seed.join("requirements.txt"), "p==1.0.0\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed"]);
+        git(&seed, &["push", "-q", remote.to_str().unwrap(), "main"]);
+
+        let mut t = tracked("o/r", Status::Open, 0);
+        (t.finding.file, t.finding.ecosystem) = ("requirements.txt".into(), "PyPI".into());
+        let mut state = State::default();
+        state.findings.insert("k".into(), t);
+        let repo = Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        };
+        let replies = vec![
+            json_response("[]", ""),
+            json_response(r#"{"number":5,"html_url":"u","user":{"login":"app"},"requested_reviewers":[]}"#, ""),
+            json_response("{}", ""),
+            json_response("{}", ""),
+        ];
+        let (mut gh, finish) = mock(replies);
+        gh.git = Some(format!("file://{}", root.path().display()));
+        let cfg = FixCfg { workdir: work.clone(), ..cfg(false, &[]) };
+        AFTER_FIXERS.set(Some(sabotage));
+        let result = fix_repo_for_test(&gh, &mut state, &repo, &cfg).await;
+        AFTER_FIXERS.set(None);
+        result.unwrap();
+        finish();
+        assert!(!work.join("stolen").exists(), "the push ran a command from the fixers' git config");
+        assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), "p==1.0.1\n");
+    }
+
+    #[test]
+    fn links_and_outside_paths_are_not_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("package.json")).unwrap();
+        assert!(plain_path(dir.path(), "package.json").is_err());
+        assert!(plain_path(dir.path(), "../package.json").is_err());
+        assert!(plain_path(dir.path(), "sub/package.json").is_ok());
+        // A linked directory would let a write land outside the clone.
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+        assert!(plain_path(dir.path(), "linked/package.json").is_err());
+    }
+
+    async fn fix_repo_for_test(gh: &GitHub, state: &mut State, repo: &Repo, cfg: &FixCfg) -> Result<()> {
+        let groups = groups_for(&repo.full_name, &state.unresolved().collect::<Vec<_>>(), 3).0;
+        fix_repo(gh, state, repo, groups, cfg, &mut FixStats::default()).await
     }
 
     #[tokio::test]

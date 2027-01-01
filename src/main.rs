@@ -186,18 +186,23 @@ impl App {
 
     /// Drop repositories that are not public from state and from earlier
     /// outputs. A dry run only drops them from memory.
-    async fn purge_private(&mut self) -> Result<()> {
+    async fn purge_private(&mut self, cmd: Cmd) -> Result<()> {
+        // Only a command that passed the identity check may write to GitHub.
+        let tracker = self.opts.tracker_repo.clone().filter(|_| cmd.writes_to_github() && !self.opts.dry_run);
         let dirs = [self.opts.report_dir.as_path(), self.opts.archive_dir.as_path()];
-        let names = privacy::referenced(&self.state, &dirs)?;
+        let mut names = privacy::referenced(&self.state, &dirs)?;
+        if let Some(tracker) = &tracker {
+            names.extend(privacy::tracker_names(&self.gh, &self.state, tracker).await?);
+        }
         let hidden = privacy::hidden(&self.gh, names, self.opts.concurrency).await?;
         if hidden.is_empty() {
             return Ok(());
         }
         tracing::info!("removing {} repositories that are not public from all outputs", hidden.len());
+        if let Some(tracker) = &tracker {
+            privacy::scrub_trackers(&self.gh, &self.state, tracker, &hidden).await?;
+        }
         if !self.opts.dry_run {
-            if let Some(tracker) = &self.opts.tracker_repo {
-                privacy::scrub_trackers(&self.gh, &self.state, tracker, &hidden).await?;
-            }
             privacy::scrub_files(&dirs, &hidden)?;
         }
         privacy::purge_state(&mut self.state, &hidden);
@@ -236,6 +241,10 @@ impl App {
         for f in &c.feeds {
             tracing::info!("feed {}: {:?}", f.source, f.status);
         }
+        self.save_collection(&c)
+    }
+
+    fn save_collection(&mut self, c: &Collection) -> Result<()> {
         if self.opts.dry_run {
             tracing::info!("[dry-run] collected {} advisories; nothing written", c.advisories.len());
             return Ok(());
@@ -414,11 +423,7 @@ impl App {
         let jwt = app_auth::app_jwt(&app_id, &key, Utc::now().timestamp())?;
         let c = coverage::collect(&self.gh, &self.gh.with_token(jwt), &self.filter(), self.opts.concurrency).await?;
         let base = self.opts.report_dir.join(format!("coverage-{}", self.date));
-        if !self.opts.dry_run {
-            std::fs::create_dir_all(&self.opts.report_dir)?;
-            std::fs::write(base.with_extension("md"), coverage::render(&self.date, &c))?;
-            std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&c)?)?;
-        }
+        self.save_coverage(&c)?;
         println!(
             "App sees {} of {} scan targets; fixable {}, scan-only {}, not selected {}, not installed {} ({})",
             c.visible(),
@@ -429,6 +434,17 @@ impl App {
             c.count("not installed"),
             base.with_extension("md").display()
         );
+        Ok(())
+    }
+
+    fn save_coverage(&self, c: &coverage::Coverage) -> Result<()> {
+        if self.opts.dry_run {
+            return Ok(());
+        }
+        let base = self.opts.report_dir.join(format!("coverage-{}", self.date));
+        std::fs::create_dir_all(&self.opts.report_dir)?;
+        std::fs::write(base.with_extension("md"), coverage::render(&self.date, c))?;
+        std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(c)?)?;
         Ok(())
     }
 
@@ -499,7 +515,7 @@ async fn main() -> Result<()> {
     if cli.cmd.writes_to_github() && !app.opts.dry_run {
         identity::require_bot_writer(&app.gh, app.opts.allow_user_writes).await?;
     }
-    app.purge_private().await?;
+    app.purge_private(cli.cmd).await?;
     match cli.cmd {
         Cmd::Collect => app.collect().await?,
         Cmd::Scan => app.scan(None).await?,
@@ -573,7 +589,9 @@ mod cli_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("reports")).unwrap();
         std::fs::write(dir.path().join("reports/2026-01-01.md"), "| `me/secret` |\n| other |\n").unwrap();
+        let tracker = json_response(r#"{"body":"- [ ] `me/secret` pkg\n- total\n"}"#, "");
         let (gh, finish) = mock(vec![
+            tracker,
             json_response(r#"{"private":true}"#, ""),
             json_response(r#"{"body":"- `me/secret` pkg\n- total\n"}"#, ""),
             json_response("{}", ""),
@@ -581,14 +599,44 @@ mod cli_tests {
         let mut app = app(dir.path(), &["ticket", "--tracker-repo", "me/ops"], gh);
         app.state.findings.insert("me/secret:x".into(), tracked("me/secret"));
         app.state.days.entry("2026-01-01".into()).or_default().tracker_issue = Some(7);
-        app.purge_private().await.unwrap();
+        app.purge_private(Cmd::Ticket).await.unwrap();
         assert!(app.state.findings.is_empty());
         for f in ["reports/2026-01-01.md", "state/findings.json"] {
             assert!(!std::fs::read_to_string(dir.path().join(f)).unwrap().contains("secret"), "{f}");
         }
         let requests = finish();
-        assert!(requests[2].starts_with("PATCH /repos/me/ops/issues/7 "), "{}", requests[2]);
-        assert!(!requests[2].contains("secret"));
+        assert!(requests[3].starts_with("PATCH /repos/me/ops/issues/7 "), "{}", requests[3]);
+        assert!(!requests[3].contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn read_only_and_dry_runs_never_write_to_a_tracker() {
+        use crate::github::tests::{json_response, mock};
+        for (args, cmd) in [
+            (vec!["scan"], Cmd::Scan),
+            (vec!["collect"], Cmd::Collect),
+            (vec!["coverage"], Cmd::Coverage),
+            (vec!["ticket", "--dry-run"], Cmd::Ticket),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gh, finish) = mock(vec![json_response(r#"{"private":true}"#, "")]);
+            let mut args = args;
+            args.extend(["--tracker-repo", "me/ops"]);
+            let mut app = app(dir.path(), &args, gh);
+            app.state.findings.insert("me/secret:x".into(), tracked("me/secret"));
+            app.state.days.entry("2026-01-01".into()).or_default().tracker_issue = Some(7);
+            app.purge_private(cmd).await.unwrap();
+            assert_eq!(finish().len(), 1, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn dry_runs_save_no_collection_or_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path(), &["collect", "--dry-run"], GitHub::new(reqwest::Client::new(), String::new()));
+        app.save_collection(&Collection::default()).unwrap();
+        app.save_coverage(&coverage::Coverage { targets: 0, installations: vec![], rows: vec![] }).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
