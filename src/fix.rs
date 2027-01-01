@@ -2003,7 +2003,7 @@ mod tests {
 
     /// Run one stage against the local remote, answering GitHub with `replies`.
     async fn stage_run(root: &Path, state: &mut State, stage: Stage<'_>, replies: Vec<String>) -> (FixStats, Vec<String>) {
-        stage_run_with(root, state, stage, replies, None).await
+        stage_run_with(root, state, stage, replies, None, 5).await
     }
 
     /// [`stage_run`] with the registries at `registry`.
@@ -2013,11 +2013,12 @@ mod tests {
         stage: Stage<'_>,
         replies: Vec<String>,
         registry: Option<String>,
+        cap: usize,
     ) -> (FixStats, Vec<String>) {
         let (mut gh, finish) = mock(replies);
         gh.registry = registry;
         gh.git = Some(format!("file://{}", root.display()));
-        let cfg = FixCfg { workdir: root.join("work"), max_attempts: 3, max_groups_per_repo: 5, ..cfg(false, &[]) };
+        let cfg = FixCfg { workdir: root.join("work"), max_attempts: 3, max_groups_per_repo: cap, ..cfg(false, &[]) };
         let stats = run_stage(&gh, state, &one_repo(), &cfg, stage).await.unwrap();
         (stats, finish())
     }
@@ -2350,6 +2351,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_push_job_holds_to_its_own_cap_and_counts_only_what_the_fix_job_tried() {
+        let names = ["b1", "b2", "b3"];
+        let file: String = names.iter().map(|p| format!("{p}==1.0.0\n")).collect();
+        // The fix job got to three upgrades and the push job may make two; then the reverse.
+        for (built, pushed) in [(3, 2), (2, 3)] {
+            let root = tempfile::tempdir().unwrap();
+            seeded(root.path(), &[("requirements.txt", &file)]);
+            let mut state = open_packages(&names);
+            let handed = root.path().join("handed");
+            stage_run_with(root.path(), &mut state, Stage::Build(&handed), vec![], None, built).await;
+            let (stats, _) = stage_run_with(root.path(), &mut state, Stage::Push(&handed), opened_pr(), None, pushed).await;
+            assert_eq!((stats.groups_fixed, stats.groups_failed), (2, 0), "{built} {pushed}");
+            let last = state.findings.values().find(|t| t.finding.package == "b3").unwrap();
+            assert_eq!((last.status, last.fix_attempts, &last.note), (Status::Open, 0, &None), "{built} {pushed}");
+        }
+    }
+
+    #[tokio::test]
     async fn fix_and_run_keep_what_the_split_run_would_refuse_when_building_the_next_upgrade() {
         let root = tempfile::tempdir().unwrap();
         let (remote, _) = seeded(root.path(), &[("requirements.txt", "p==1.0.0 \\\n    --hash=sha256:00\nq==1.0.0\n")]);
@@ -2411,7 +2430,7 @@ mod tests {
         let (index, _finish) =
             mock_with(|_| json_response(&format!(r#"{{"name":"p","vers":"1.0.1","cksum":"{}","deps":[]}}"#, "0".repeat(64)), ""));
         let registry = Some(index.api_base());
-        let (stats, requests) = stage_run_with(root.path(), &mut open_cargo(), Stage::Push(&handed), opened_pr(), registry).await;
+        let (stats, requests) = stage_run_with(root.path(), &mut open_cargo(), Stage::Push(&handed), opened_pr(), registry, 5).await;
         assert_eq!((stats.errors, stats.prs_opened), (0, 1));
         let opened = requests.iter().find(|r| r.starts_with("POST /repos/o/r/pulls ")).unwrap();
         assert!(opened.contains("New in the lock files") && opened.contains("- `p@1.0.1`"), "{opened}");
@@ -2465,7 +2484,7 @@ mod tests {
             json_response(&body, "")
         });
         let registry = Some(index.api_base());
-        let (stats, _) = stage_run_with(root.path(), &mut state, Stage::Push(&handed), vec![json_response("[]", "")], registry).await;
+        let (stats, _) = stage_run_with(root.path(), &mut state, Stage::Push(&handed), vec![json_response("[]", "")], registry, 5).await;
         // The content check accepts it; the recheck of the major versions does not.
         assert_eq!((stats.errors, stats.groups_failed), (0, 1));
         assert!(git(&remote, &["branch", "--list", "fix"]).is_empty());
