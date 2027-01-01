@@ -42,7 +42,9 @@ pub struct RepoDeps {
 /// List dependency files on the default branch and parse them.
 pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
     let mut out = RepoDeps::default();
-    let listing = gh.get::<Value>(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, repo.default_branch)).await;
+    let listing = gh
+        .get::<Value>(&format!("/repos/{}/git/trees/{}?recursive=1", repo.full_name, crate::github::encode_ref(&repo.default_branch)))
+        .await;
     let tree = match listing {
         Ok(tree) => tree,
         // 409 is GitHub's answer for a repository without commits. A 404 is not: the
@@ -112,7 +114,7 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
         }
     }
     res.dependencies = all.len();
-    match osv_match::match_deps(http, &all, today_ids).await {
+    match osv_match::match_deps(http, gh.osv_api(), &all, today_ids).await {
         Ok(f) => res.findings = f,
         Err(e) => res.errors.push(format!("osv match: {e:#}")),
     }

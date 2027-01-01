@@ -802,7 +802,10 @@ pub async fn run(gh: &GitHub, state: &mut State, repos: &HashMap<String, Repo>, 
 }
 
 async fn require_approval_rule(gh: &GitHub, repo: &str, base: &str) -> Result<()> {
-    let rules: Vec<Value> = gh.get(&format!("/repos/{repo}/rules/branches/{base}")).await.context("cannot read the branch rules")?;
+    let rules: Vec<Value> = gh
+        .get(&format!("/repos/{repo}/rules/branches/{}", crate::github::encode_ref(base)))
+        .await
+        .context("cannot read the branch rules")?;
     let gated =
         rules.iter().any(|r| r["type"] == "pull_request" && r["parameters"]["required_approving_review_count"].as_u64().unwrap_or(0) >= 1);
     if !gated {
@@ -820,7 +823,8 @@ async fn fix_repo(gh: &GitHub, state: &mut State, repo: &Repo, groups: Vec<Group
     let _ = std::fs::remove_dir_all(fixer_home());
     std::fs::create_dir_all(&cfg.workdir)?;
     let owner = name.split('/').next().unwrap_or_default();
-    let open_prs: Vec<Value> = gh.get(&format!("/repos/{name}/pulls?head={owner}:{}&state=open", cfg.branch)).await?;
+    let open_prs: Vec<Value> =
+        gh.get(&format!("/repos/{name}/pulls?head={owner}:{}&state=open", crate::github::encode_ref(&cfg.branch))).await?;
     let mut existing = open_prs.into_iter().next();
     let by_person = cfg.bot_authored_only && existing.as_ref().is_some_and(|p| p["user"]["type"].as_str() != Some("Bot"));
     if by_person && !cfg.close_legacy_prs {
@@ -1446,6 +1450,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_base_branch_name_is_encoded_in_the_rules_lookup() {
+        let (gh, finish) = mock(vec![json_response("[]", "")]);
+        assert!(require_approval_rule(&gh, "o/r", "release/#1").await.is_err());
+        let requests = finish();
+        assert!(requests[0].starts_with("GET /repos/o/r/rules/branches/release%2F%231 "), "{requests:?}");
+    }
+
+    #[tokio::test]
     async fn merges_only_after_the_required_reviewer_approved_the_head() {
         let mut t = tracked("o/r", Status::FixProposed, 1);
         t.pr = Some(PrRef { number: 1, url: String::new(), auto_merge: false, review_asked: None });
@@ -1459,6 +1471,7 @@ mod tests {
             (vec!["owner"], Some(vec![]), 0),
             (vec!["owner"], Some(vec![review("APPROVED", "old")]), 0),
             (vec!["owner"], Some(vec![review("APPROVED", "abc"), review("CHANGES_REQUESTED", "abc")]), 0),
+            (vec!["owner"], Some(vec![review("APPROVED", "abc").replace("owner", "someone-else")]), 0),
             (vec!["owner"], Some(vec![review("APPROVED", "abc")]), 1),
         ] {
             let mut responses = vec![pr.clone(), checks[0].clone(), checks[1].clone()];

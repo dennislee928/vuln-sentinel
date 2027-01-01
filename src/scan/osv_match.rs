@@ -16,7 +16,7 @@ fn query_version(d: &Dep) -> String {
     }
 }
 
-pub async fn match_deps(http: &reqwest::Client, deps: &[(String, Dep)], today_ids: &HashSet<String>) -> Result<Vec<Finding>> {
+pub async fn match_deps(http: &reqwest::Client, api: &str, deps: &[(String, Dep)], today_ids: &HashSet<String>) -> Result<Vec<Finding>> {
     // Query each unique (ecosystem, name, version) once.
     let mut uniq: Vec<(String, String, String)> =
         deps.iter().map(|(_, d)| (d.ecosystem.clone(), d.name.clone(), query_version(d))).collect();
@@ -25,14 +25,8 @@ pub async fn match_deps(http: &reqwest::Client, deps: &[(String, Dep)], today_id
     let mut hits: HashMap<(String, String, String), Vec<String>> = HashMap::new();
     for chunk in uniq.chunks(BATCH) {
         let queries: Vec<Value> = chunk.iter().map(|(e, n, v)| json!({"package": {"ecosystem": e, "name": n}, "version": v})).collect();
-        let resp: Value = http
-            .post("https://api.osv.dev/v1/querybatch")
-            .json(&json!({ "queries": queries }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let resp: Value =
+            http.post(format!("{api}/v1/querybatch")).json(&json!({ "queries": queries })).send().await?.error_for_status()?.json().await?;
         for (q, r) in chunk.iter().zip(resp["results"].as_array().into_iter().flatten()) {
             let ids: Vec<String> =
                 r["vulns"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str().map(str::to_string)).collect();
@@ -46,7 +40,7 @@ pub async fn match_deps(http: &reqwest::Client, deps: &[(String, Dep)], today_id
     ids.dedup();
     let details: HashMap<String, Value> = stream::iter(ids)
         .map(|id| async move {
-            let v = http.get(format!("https://api.osv.dev/v1/vulns/{id}")).send().await.ok()?.json::<Value>().await.ok()?;
+            let v = http.get(format!("{api}/v1/vulns/{id}")).send().await.ok()?.json::<Value>().await.ok()?;
             Some((id.clone(), v))
         })
         .buffer_unordered(24)

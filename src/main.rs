@@ -99,6 +99,9 @@ pub struct Opts {
     /// made as the vuln-sentinel-fix-bot[bot] App installation. Never set this for the daily bot.
     #[arg(long, env = "VS_ALLOW_USER_WRITES", global = true)]
     allow_user_writes: bool,
+    /// `app` when the token is a GitHub App installation token.
+    #[arg(long, env = "VS_AUTH_MODE", global = true)]
+    auth_mode: Option<String>,
     #[arg(long, default_value_t = 8, global = true)]
     concurrency: usize,
     /// Ops repository (`owner/name`) for tracker issues and report links.
@@ -356,7 +359,7 @@ impl App {
             }),
             branch: self.opts.fix_branch.clone(),
             close_legacy_prs: self.opts.close_legacy_prs,
-            bot_authored_only: std::env::var("VS_AUTH_MODE").as_deref() == Ok("app"),
+            bot_authored_only: self.opts.auth_mode.as_deref() == Some("app"),
         }
     }
 
@@ -367,13 +370,8 @@ impl App {
         let st = ticket::sync(&self.gh, &mut self.state, &with_issues, &cfg).await?;
         tracing::info!("tickets: {st:?}");
         self.save_state()?;
-        let days: Vec<String> = self.state.days.iter().filter(|(_, d)| !d.archived).map(|(k, _)| k.clone()).collect();
-        for d in days {
-            if self.state.for_day(&d).next().is_some() {
-                if let Err(e) = ticket::sync_tracker(&self.gh, &mut self.state, &d, &cfg, false).await {
-                    tracing::warn!("tracker {d}: {e:#}");
-                }
-            }
+        if let Err(e) = ticket::sync_tracker(&self.gh, &mut self.state, &cfg).await {
+            tracing::warn!("tracker: {e:#}");
         }
         self.save_state()?;
         self.refresh_reports()
@@ -408,14 +406,8 @@ impl App {
             tracing::info!("[dry-run] would archive {} days", days.len());
             return Ok(());
         }
-        let cfg = self.ticket_cfg();
         for d in &days {
             self.write_report(d)?;
-            if self.state.for_day(d).next().is_some() || self.state.days[d].tracker_issue.is_some() {
-                if let Err(e) = ticket::sync_tracker(&self.gh, &mut self.state, d, &cfg, true).await {
-                    tracing::warn!("tracker {d}: {e:#}");
-                }
-            }
             archive::archive_day(&mut self.state, d, &self.opts.report_dir, &self.opts.archive_dir, Utc::now())?;
             tracing::info!("archived {d}");
         }
@@ -542,6 +534,9 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod e2e;
 
 #[cfg(test)]
 mod cli_tests {
@@ -678,11 +673,15 @@ mod cli_tests {
         let tracker = json_response(r#"{"body":"- [ ] `me/secret` pkg\n- total\n"}"#, "");
         let (gh, finish) = mock(vec![
             tracker,
+            json_response(r#"{"body":"- `me/secret` pkg\n"}"#, ""),
             json_response(r#"{"private":true}"#, ""),
             json_response(r#"{"body":"- `me/secret` pkg\n- total\n"}"#, ""),
             json_response("{}", ""),
+            json_response(r#"{"body":"- `me/secret` pkg\n"}"#, ""),
+            json_response("{}", ""),
         ]);
         let mut app = app(dir.path(), &["ticket", "--tracker-repo", "me/ops"], gh);
+        app.state.tracker_issue = Some(8);
         app.state.findings.insert("me/secret:x".into(), tracked("me/secret"));
         app.state.days.entry("2026-01-01".into()).or_default().tracker_issue = Some(7);
         app.purge_private(Cmd::Ticket).await.unwrap();
@@ -691,8 +690,9 @@ mod cli_tests {
             assert!(!std::fs::read_to_string(dir.path().join(f)).unwrap().contains("secret"), "{f}");
         }
         let requests = finish();
-        assert!(requests[3].starts_with("PATCH /repos/me/ops/issues/7 "), "{}", requests[3]);
-        assert!(!requests[3].contains("secret"));
+        assert!(requests[4].starts_with("PATCH /repos/me/ops/issues/7 "), "{}", requests[4]);
+        assert!(!requests[4].contains("secret"));
+        assert!(requests[6].starts_with("PATCH /repos/me/ops/issues/8 "), "{}", requests[6]);
     }
 
     #[tokio::test]
@@ -738,6 +738,13 @@ mod cli_tests {
                 assert!(step.contains(dry), "{step}");
             }
         }
+    }
+
+    #[test]
+    fn the_action_verifies_the_downloaded_binary() {
+        let action = include_str!("../action.yml");
+        let check = action.find("\"${sha[@]}\" -c -").expect("checksum verification");
+        assert!(check < action.find("tar -xzf").unwrap());
     }
 
     #[test]

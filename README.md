@@ -4,7 +4,7 @@ A GitHub Action, written in Rust, that runs every day and:
 
 1. **Collects** the newest advisories from CVE (NVD), OSV, ENISA EUVD, the GitHub Advisory Database, OpenSSF Malicious Packages, Vulners, Sploitus and AttackerKB. Each advisory is mapped to the OWASP Top 10 through its CWE. The results go into `reports/{date}.md`.
 2. **Scans** every repository you own or reach through your organizations: lockfiles on the default branch are matched against the full OSV database, and hits that come from that day's advisories are highlighted.
-3. **Opens tickets**: one issue per vulnerable package in the affected repo, plus a daily tracker issue in your ops repo.
+3. **Opens tickets**: one issue per vulnerable package in the affected repo, plus one rolling tracker issue in your ops repo.
 4. **Fixes**: upgrades each package to the minimal fixed version with the ecosystem's own tool and opens one PR per repo for manual review and merge.
 5. **Verifies** again until every finding from that day is resolved, then **archives** the report, the raw advisories and the resolution metrics into `archive/{date}/`.
 

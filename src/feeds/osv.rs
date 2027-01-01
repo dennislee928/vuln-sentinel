@@ -3,6 +3,7 @@
 //! then fetches each changed record and keeps the newly *published* ones.
 use super::{FeedCtx, FeedOutput};
 use crate::model::{severity_from_score, Advisory, PkgRef};
+use chrono::{DateTime, Utc};
 use futures::{stream, StreamExt};
 use serde_json::Value;
 
@@ -27,9 +28,7 @@ pub async fn fetch(ctx: &FeedCtx) -> FeedOutput {
         };
         ids.extend(recent_ids(&body, ctx.since));
     }
-    ids.sort();
-    ids.dedup();
-    ids.truncate(MAX_RECORDS);
+    let ids = newest(ids, MAX_RECORDS);
     let records: Vec<Option<Value>> = stream::iter(ids)
         .map(|id| async move {
             let r = ctx.http.get(format!("https://api.osv.dev/v1/vulns/{id}")).send().await.ok()?;
@@ -47,13 +46,20 @@ pub async fn fetch(ctx: &FeedCtx) -> FeedOutput {
     Ok(Ok(out))
 }
 
+/// At most `max` distinct ids, the most recently modified first.
+fn newest(mut ids: Vec<(DateTime<Utc>, String)>, max: usize) -> Vec<String> {
+    ids.sort_by(|a, b| b.cmp(a));
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().map(|(_, id)| id).filter(|id| seen.insert(id.clone())).take(max).collect()
+}
+
 /// Lines are `timestamp,id`, newest first; stop at the first older entry.
-pub fn recent_ids(csv: &str, since: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+pub fn recent_ids(csv: &str, since: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
     let mut out = Vec::new();
     for line in csv.lines() {
         let Some((ts, id)) = line.split_once(',') else { continue };
         match super::parse_rfc3339(ts) {
-            Some(t) if t >= since => out.push(id.rsplit('/').next().unwrap_or(id).to_string()),
+            Some(t) if t >= since => out.push((t, id.rsplit('/').next().unwrap_or(id).to_string())),
             Some(_) => break,
             None => continue,
         }
@@ -142,7 +148,8 @@ mod tests {
     fn recent_ids_stops_at_cutoff() {
         let csv = "2026-10-28T09:00:00Z,RUSTSEC-2026-0414\n2026-10-27T16:30:00Z,GHSA-aaaa\n2026-10-20T00:00:00Z,GHSA-old\n";
         let since = parse_rfc3339("2026-10-27T00:00:00Z").unwrap();
-        assert_eq!(recent_ids(csv, since), vec!["RUSTSEC-2026-0414", "GHSA-aaaa"]);
+        let ids: Vec<String> = recent_ids(csv, since).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, vec!["RUSTSEC-2026-0414", "GHSA-aaaa"]);
     }
 
     fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -163,6 +170,13 @@ mod tests {
 #[cfg(test)]
 mod severity_tests {
     use super::*;
+
+    #[test]
+    fn a_full_feed_keeps_the_newest_records() {
+        let at = |s: i64| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        let ids = vec![(at(1), "AAA".to_string()), (at(3), "ZZZ".to_string()), (at(2), "MMM".to_string()), (at(1), "ZZZ".to_string())];
+        assert_eq!(newest(ids, 2), ["ZZZ", "MMM"]);
+    }
 
     #[test]
     fn cvss3_vectors_give_a_severity() {

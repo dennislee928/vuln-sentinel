@@ -73,6 +73,11 @@ pub struct Day {
 pub struct State {
     pub findings: BTreeMap<String, Tracked>,
     pub days: BTreeMap<String, Day>,
+    /// The one tracker issue in the ops repository.
+    #[serde(default)]
+    pub tracker_issue: Option<u64>,
+    #[serde(default)]
+    pub tracker_hash: u64,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -170,6 +175,9 @@ impl State {
                     if t.status == Status::Resolved {
                         t.status = Status::Open;
                         t.resolved_at = None;
+                        // The earlier PR and attempts belong to the last occurrence.
+                        t.pr = None;
+                        t.fix_attempts = 0;
                         t.note = Some(format!("regressed on {today}"));
                         r.reopened += 1;
                     }
@@ -179,6 +187,10 @@ impl State {
                     t.finding.new_today = new_today;
                 }
                 None => {
+                    // A day with a new finding is open again, so it gets a report and is archived again.
+                    if let Some(day) = self.days.get_mut(today) {
+                        day.archived = false;
+                    }
                     self.findings.insert(
                         f.key(),
                         Tracked {
@@ -227,6 +239,24 @@ mod tests {
             fixed: Some("1.0.1".into()),
             new_today: false,
         }
+    }
+
+    #[test]
+    fn a_returning_finding_starts_over_and_reopens_its_day() {
+        let mut s = State::default();
+        let now = Utc::now();
+        let scanned: HashSet<String> = ["me/a".to_string()].into();
+        s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-28", now);
+        let t = s.findings.values_mut().next().unwrap();
+        (t.fix_attempts, t.pr) = (3, Some(PrRef { number: 1, url: String::new(), auto_merge: false, review_asked: None }));
+        s.reconcile(&[], &scanned, "2026-10-28", now);
+        s.reconcile(&[f("me/a", "x")], &scanned, "2026-10-29", now);
+        let t = s.findings.values().next().unwrap();
+        assert!(t.fix_attempts == 0 && t.pr.is_none());
+
+        s.days.entry("2026-10-30".into()).or_default().archived = true;
+        s.reconcile(&[f("me/a", "x"), f("me/a", "y")], &scanned, "2026-10-30", now);
+        assert!(!s.days["2026-10-30"].archived);
     }
 
     #[test]

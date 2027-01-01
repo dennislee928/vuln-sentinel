@@ -125,10 +125,14 @@ pub fn metrics_md(m: &Metrics) -> String {
 /// Days that are complete: scanned, not yet archived, nothing unresolved.
 /// The current day is only archived once its scan has run.
 pub fn archivable(state: &State) -> Vec<String> {
+    let unresolved: BTreeSet<String> = state.unresolved().map(|t| t.group()).collect();
+    // An issue with nothing left to report that is still open was not closed yet.
+    // Archiving would forget it, and the close would never be tried again.
+    let unclosed = |t: &crate::state::Tracked| t.issue.as_ref().is_some_and(|i| i.open) && !unresolved.contains(&t.group());
     state
         .days
         .iter()
-        .filter(|(d, day)| !day.archived && day.repos_scanned > 0 && state.for_day(d).all(|t| t.status == Status::Resolved))
+        .filter(|(d, day)| !day.archived && day.repos_scanned > 0 && state.for_day(d).all(|t| t.status == Status::Resolved && !unclosed(t)))
         .map(|(d, _)| d.clone())
         .collect()
 }
@@ -138,16 +142,30 @@ pub fn archivable(state: &State) -> Vec<String> {
 pub fn archive_day(state: &mut State, date: &str, report_dir: &Path, archive_dir: &Path, now: DateTime<Utc>) -> Result<()> {
     let dest = archive_dir.join(date);
     std::fs::create_dir_all(&dest)?;
+    // A day archived before keeps what was archived then.
+    let mut all = state.clone();
+    if let Ok(old) = std::fs::read_to_string(dest.join("findings.json")) {
+        for t in serde_json::from_str::<Vec<crate::state::Tracked>>(&old)? {
+            all.findings.entry(t.finding.key()).or_insert(t);
+        }
+    }
+    let earlier_report = std::fs::read_to_string(dest.join("report.md")).ok();
     for (src, dst) in [(format!("{date}.md"), "report.md"), (format!("{date}.json"), "advisories.json")] {
         let s = report_dir.join(&src);
         if s.exists() {
             std::fs::rename(&s, dest.join(dst)).or_else(|_| std::fs::copy(&s, dest.join(dst)).and_then(|_| std::fs::remove_file(&s)))?;
         }
     }
-    let m = metrics(state, date, now);
+    if let Some(old) = earlier_report {
+        let new = std::fs::read_to_string(dest.join("report.md")).unwrap_or_default();
+        if new != old {
+            std::fs::write(dest.join("report.md"), format!("{old}\n---\n\n{new}"))?;
+        }
+    }
+    let m = metrics(&all, date, now);
     std::fs::write(dest.join("metrics.json"), serde_json::to_string_pretty(&m)? + "\n")?;
     std::fs::write(dest.join("metrics.md"), metrics_md(&m))?;
-    let findings: Vec<_> = state.for_day(date).cloned().collect();
+    let findings: Vec<_> = all.for_day(date).cloned().collect();
     std::fs::write(dest.join("findings.json"), serde_json::to_string_pretty(&findings)? + "\n")?;
     let day = state.days.entry(date.to_string()).or_default();
     day.archived = true;
@@ -201,5 +219,17 @@ mod tests {
         let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(arc.join("2026-10-28/metrics.json")).unwrap()).unwrap();
         assert_eq!((m["findings"].as_u64(), m["resolved"].as_u64()), (Some(2), Some(2)));
         assert!(s.findings.is_empty() && s.days["2026-10-28"].archived);
+
+        // New findings for the same day: archiving again keeps the first ones.
+        s.reconcile(&[f("z")], &scanned, "2026-10-28", now);
+        s.reconcile(&[], &scanned, "2026-10-28", now);
+        assert_eq!(archivable(&s), vec!["2026-10-28"]);
+        std::fs::write(rep.join("2026-10-28.md"), "# second").unwrap();
+        archive_day(&mut s, "2026-10-28", &rep, &arc, now).unwrap();
+        let report = std::fs::read_to_string(arc.join("2026-10-28/report.md")).unwrap();
+        assert!(report.starts_with("# r\n") && report.contains("# second"), "{report}");
+        let all: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(arc.join("2026-10-28/findings.json")).unwrap()).unwrap();
+        assert_eq!(all.len(), 3);
     }
 }
