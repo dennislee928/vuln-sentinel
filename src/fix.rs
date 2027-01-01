@@ -416,16 +416,26 @@ async fn carry(dir: &Path) -> Result<Vec<(String, Option<Vec<u8>>)>> {
 }
 
 /// Why the files of one upgrade may not be edited: a link would lead a fixer
-/// to another file than the one named.
+/// to another file than the one named. Only the file and what its fixer reads
+/// beside it matter.
 fn linked_manifest(root: &Path, file: &str) -> Option<String> {
     if let Err(e) = plain_path(root, file) {
         return Some(e.to_string());
     }
+    let beside: &[&str] = match lockfiles::kind(file)? {
+        "cargo" => &["Cargo.toml"],
+        "npm" | "yarn" | "pnpm" => &["package.json"],
+        "go" => &["go.sum"],
+        "poetry" | "uv" => &["pyproject.toml"],
+        "bundler" => &["Gemfile"],
+        "composer" => &["composer.json"],
+        "pub" => &["pubspec.yaml"],
+        _ => &[],
+    };
     let dir = root.join(file);
-    std::fs::read_dir(dir.parent()?).ok()?.flatten().find_map(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        (is_manifest(&name) && e.file_type().is_ok_and(|t| t.is_symlink())).then(|| format!("{name} is a symbolic link"))
-    })
+    let dir = dir.parent()?;
+    let name = beside.iter().find(|n| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.file_type().is_symlink()))?;
+    Some(format!("{name} is a symbolic link"))
 }
 
 /// Write one upgrade into a clone no fixer has touched. Only manifest and lock
@@ -1986,6 +1996,19 @@ mod tests {
         let mut state = open_in(&["requirements.txt"]);
         let (stats, _) = stage_run(root.path(), &mut state, Stage::Push(&built), no_pr()).await;
         assert!(stats.errors == 1 && !branch_exists());
+    }
+
+    #[test]
+    fn only_a_link_the_fixer_would_follow_holds_a_file_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real"), "{}").unwrap();
+        for name in ["requirements.txt", "package-lock.json", "go.mod"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::os::unix::fs::symlink("real", dir.path().join("package.json")).unwrap();
+        assert!(linked_manifest(dir.path(), "requirements.txt").is_none());
+        assert!(linked_manifest(dir.path(), "go.mod").is_none());
+        assert!(linked_manifest(dir.path(), "package-lock.json").is_some_and(|why| why.contains("package.json")));
     }
 
     #[tokio::test]
