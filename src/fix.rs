@@ -102,11 +102,22 @@ const INHERITED_ENV: &[&str] = &[
 fn git_auth(token: &str) -> Vec<(&'static str, String)> {
     let basic = STANDARD.encode(format!("x-access-token:{token}"));
     vec![
-        ("GIT_CONFIG_COUNT", "1".into()),
-        ("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader".into()),
-        ("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}")),
+        ("GIT_CONFIG_COUNT", "2".into()),
+        ("GIT_CONFIG_KEY_1", "http.https://github.com/.extraheader".into()),
+        ("GIT_CONFIG_VALUE_1", format!("AUTHORIZATION: basic {basic}")),
     ]
 }
+
+/// Applied to every subprocess, so that git started by a package manager also
+/// has no credential helper, whatever the system's git config says. This is
+/// entry 0 of the list; [`git_auth`] adds entry 1.
+const NO_CREDENTIAL_HELPER: [(&str, &str); 4] = [
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "credential.helper"),
+    ("GIT_CONFIG_VALUE_0", ""),
+    // cargo's built-in git library ignores these variables.
+    ("CARGO_NET_GIT_FETCH_WITH_CLI", "true"),
+];
 
 async fn sh(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     sh_env(dir, prog, args, &[]).await
@@ -116,6 +127,7 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
     tracing::debug!("{}$ {prog} {}", dir.display(), redact(&args.join(" ")));
     let mut cmd = Command::new(prog);
     cmd.env_clear().envs(INHERITED_ENV.iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
+    cmd.envs(NO_CREDENTIAL_HELPER);
     if prog == "git" {
         // A fixer may have written hooks or settings into the clone. No credential
         // helper: git erases a stored login when a server rejects a request.
@@ -157,6 +169,15 @@ fn isolate(cmd: &mut std::process::Command) {
     let home = std::env::temp_dir().join("vuln-sentinel-test-home");
     let _ = std::fs::create_dir_all(&home);
     cmd.env("HOME", home).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+}
+
+/// Git for test fixtures.
+#[cfg(test)]
+fn test_git() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    isolate(&mut cmd);
+    cmd.args(["-c", "credential.helper="]);
+    cmd
 }
 
 /// Strip credentials embedded in clone URLs from tool output.
@@ -849,8 +870,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (remote, work) = (tmp.path().join("remote.git"), tmp.path().join("work"));
         let git = |dir: &Path, args: &[&str]| {
-            let mut cmd = std::process::Command::new("git");
-            isolate(&mut cmd);
+            let mut cmd = test_git();
             let ok = cmd.args(args).current_dir(dir).status().unwrap().success();
             assert!(ok, "git {args:?}");
         };
@@ -1022,6 +1042,13 @@ mod tests {
         sh(dir.path(), "git", &commit).await.unwrap();
         let helpers = sh(dir.path(), "git", &["config", "--get-all", "credential.helper"]).await.unwrap();
         assert_eq!(helpers.lines().last(), Some(""), "{helpers}");
+        // Git started by a fixer (npm, cargo, go, ...) gets no `-c` from us.
+        let nested = sh(dir.path(), "sh", &["-c", "git config --get-all credential.helper"]).await.unwrap();
+        assert_eq!(nested.lines().last(), Some(""), "{nested}");
+        let authed = sh_env(dir.path(), "sh", &["-c", "git config --get-all credential.helper"], &git_auth("t")).await.unwrap();
+        assert_eq!(authed.lines().last(), Some(""), "{authed}");
+        let helper = test_git().current_dir(dir.path()).args(["config", "--get-all", "credential.helper"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&helper.stdout).lines().last(), Some(""));
         let e = sh(dir.path(), "git", &["ls-remote", "https://github.com/o/r.git"]).await.unwrap_err().to_string();
         assert!(e.contains("not allowed"), "{e}");
 
