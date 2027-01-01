@@ -284,6 +284,8 @@ pub(crate) mod tests {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // macOS hands down the listener's non-blocking mode.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut bytes = Vec::new();
                 let mut buf = [0; 4096];
