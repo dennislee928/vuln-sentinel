@@ -1,15 +1,25 @@
 name: Rust Fixer Remediation E2E
 
+# A trial on the validation repository only, started by hand. Fixing runs code of
+# that repository, so it uses separate runners, like fix-target.yml:
+#   identity  read-only App token   checks whose token it is; writes nothing
+#   plant     App token             opens a PR that plants a vulnerable version
+#   prepare   App token             scan, ticket          runs no repository code
+#   build     read only             runs the fixers       no App key, no write token
+#   publish   App token             checks, pushes        runs no repository code
+#   verify    App token             rescans after a human merged
+# No job restores an Actions cache.
+
 on:
   workflow_dispatch:
     inputs:
       phase:
-        description: Create a fix PR, or verify after human approval and merge
+        description: identity (writes nothing), plant, remediate, then verify after approval and merge
         type: choice
-        options: [remediate, verify]
-        default: remediate
+        options: [identity, plant, remediate, verify]
+        default: identity
       state-run-id:
-        description: Remediation run ID whose state to verify (required for verify)
+        description: ID of a successful remediate run, whose state to verify (required for verify)
         type: string
         default: ''
 
@@ -21,32 +31,175 @@ concurrency:
   group: vuln-sentinel-remediation-e2e
   cancel-in-progress: false
 
+env:
+  TEST_REPO: dennislee928/vuln-sentinel-e2e-lab
+  TARGET_PACKAGE: minimist
+  REQUIRED_CHECK: dependency-test
+  VS_AUTH_MODE: app
+  ARGS: >-
+    --repos dennislee928/vuln-sentinel-e2e-lab --tracker-repo dennislee928/vuln-sentinel-e2e-lab
+    --auto-merge false --max-fix-repos 1 --fix-packages minimist
+    --fix-branch vuln-sentinel/app-remediation-e2e
+    --fix-reviewers dennislee928 --fix-assignees dennislee928
+
 jobs:
-  remediation-e2e:
+  identity:
+    if: inputs.phase == 'identity'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      TEST_REPO: dennislee928/vuln-sentinel-e2e-lab
-      TARGET_PACKAGE: minimist
-      REQUIRED_CHECK: dependency-test
-      VS_AUTH_MODE: app
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+        with: { persist-credentials: false }
+      - run: cargo build --release --locked
+      - name: Generate a read-only token for the validation repository
+        id: bot
+        uses: actions/create-github-app-token@v2
         with:
-          node-version: '22'
-      # No Actions cache here: the Fix Bot's build job runs repository code and could have written it.
-      - name: Build the Rust fixer from this exact commit
-        run: cargo build --release --locked
-      - name: Restore findings from the remediation run
-        if: inputs.phase == 'verify'
+          app-id: ${{ vars.VULN_SENTINEL_APP_ID }}
+          private-key: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+          owner: dennislee928
+          repositories: vuln-sentinel-e2e-lab
+          permission-contents: read
+      - name: Check that the token belongs to the App
         env:
-          GH_TOKEN: ${{ github.token }}
-          STATE_RUN_ID: ${{ inputs.state-run-id }}
+          VS_TOKEN: ${{ steps.bot.outputs.token }}
+        run: target/release/vuln-sentinel check-identity
+
+  plant:
+    if: inputs.phase == 'plant'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      # Before any token exists. No package script runs.
+      - name: Pin the vulnerable version
         run: |
           set -euo pipefail
-          [[ "$STATE_RUN_ID" =~ ^[0-9]+$ ]]
-          gh run download "$STATE_RUN_ID" -R "$GITHUB_REPOSITORY" --name remediation-e2e-state --dir state
+          git clone --quiet --depth 1 "https://github.com/$TEST_REPO.git" lab
+          cd lab
+          npm install minimist@1.2.5 --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund
+          [[ "$(git diff --name-only | paste -sd, -)" == "package-lock.json,package.json" ]]
+      - name: Generate a token scoped to the validation repository
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.VULN_SENTINEL_APP_ID }}
+          private-key: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+          owner: dennislee928
+          repositories: vuln-sentinel-e2e-lab
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open the planting pull request as the App
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          cd lab
+          git config user.name 'vuln-sentinel-fix-bot[bot]'
+          git config user.email '358770742+vuln-sentinel-fix-bot[bot]@users.noreply.github.com'
+          git checkout -q -b trial/plant-minimist
+          git commit -q -am 'test: plant minimist 1.2.5 for the Fix Bot trial'
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' push -q origin trial/plant-minimist
+          gh pr create -R "$TEST_REPO" --head trial/plant-minimist --base main \
+            --title 'test: plant minimist 1.2.5 for the Fix Bot trial' \
+            --body 'Pins a version with GHSA-xvch-5gv4-984h so that the trial has something to fix. Approve and merge, then run the remediate phase.'
+
+  prepare:
+    if: inputs.phase == 'remediate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cargo build --release --locked
+      - name: Generate a token that can open issues
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.VULN_SENTINEL_APP_ID }}
+          private-key: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+          owner: dennislee928
+          repositories: vuln-sentinel-e2e-lab
+          permission-contents: read
+          permission-pull-requests: read
+          permission-issues: write
+      - name: Scan and open the issue
+        env:
+          VS_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          target/release/vuln-sentinel scan $ARGS
+          target/release/vuln-sentinel ticket $ARGS
+      - name: Pack state and reports for the next jobs
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p state reports
+          tar -cf prepared.tar state reports
+          echo "sha256=$(sha256sum prepared.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remediation-e2e-prepared
+          path: prepared.tar
+          retention-days: 1
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Code of the validation repository runs here. No secret, and a token that can only read.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: remediation-e2e-prepared
+      - name: Names of the build job's environment, then run the fixers
+        env:
+          VS_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Names only, never values.
+          compgen -e | sort
+          tar -xf prepared.tar
+          target/release/vuln-sentinel fix-build $ARGS --bundle-dir fix-bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remediation-e2e-bundle
+          path: fix-bundle/
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: remediation-e2e-prepared
+      - name: Unpack state, unchanged since the prepare job
+        id: unpack
+        env:
+          SHA256: ${{ needs.prepare.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  prepared.tar" | sha256sum -c -
+          tar -xf prepared.tar
+      - uses: actions/download-artifact@v4
+        with:
+          name: remediation-e2e-bundle
+          path: fix-bundle
       - name: Generate a token scoped to the validation repository
         id: bot
         uses: actions/create-github-app-token@v2
@@ -58,43 +211,81 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
-      - name: Scan, open issue and fix with the Rust binary
-        if: inputs.phase == 'remediate'
+      - name: Check the hand-over, push and open the fix PR
         env:
           VS_TOKEN: ${{ steps.bot.outputs.token }}
-        shell: bash
         run: |
           set -euo pipefail
-          args=(--repos "$TEST_REPO" --tracker-repo "$TEST_REPO" --auto-merge false --max-fix-repos 1 --fix-packages "$TARGET_PACKAGE" --fix-branch vuln-sentinel/app-remediation-e2e --fix-reviewers dennislee928 --fix-assignees dennislee928)
-          target/release/vuln-sentinel scan "${args[@]}"
-          target/release/vuln-sentinel ticket "${args[@]}"
-          target/release/vuln-sentinel fix "${args[@]}"
-          target/release/vuln-sentinel ticket "${args[@]}"
-      - name: Verify merged default branch and close resolved issue
-        if: inputs.phase == 'verify'
-        env:
-          VS_TOKEN: ${{ steps.bot.outputs.token }}
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/check-remediation-e2e.py before-verify
-          target/release/vuln-sentinel verify --repos "$TEST_REPO" --tracker-repo "$TEST_REPO" --auto-merge false --fix-packages "$TARGET_PACKAGE" --fix-branch vuln-sentinel/app-remediation-e2e
-          python3 scripts/check-remediation-e2e.py verified
+          target/release/vuln-sentinel fix-push $ARGS --bundle-dir fix-bundle
+          target/release/vuln-sentinel ticket $ARGS
       - name: Assert Bot author, reviewer and disabled merge
-        if: inputs.phase == 'remediate'
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
         run: python3 scripts/check-remediation-e2e.py proposed
-      - uses: actions/upload-artifact@v4
-        if: always()
+      # The verify phase accepts only what is signed here.
+      - name: Sign the state
+        id: sign
+        if: always() && steps.unpack.outcome == 'success'
+        env:
+          VS_APP_PRIVATE_KEY: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+        run: target/release/vuln-sentinel state-sign --repos "$TEST_REPO" --run-id "$GITHUB_RUN_ID"
+      # overwrite: the build job must not be able to claim these names first.
+      - name: Upload the signed state
+        if: always() && steps.sign.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
           name: remediation-e2e-state
-          path: state/findings.json
+          path: |
+            state/findings.json
+            state/findings.sig
           if-no-files-found: error
+          overwrite: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: remediation-e2e-reports
           path: reports/
           if-no-files-found: ignore
+          overwrite: true
+
+  verify:
+    if: inputs.phase == 'verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cargo build --release --locked
+      - name: Restore the signed findings of a successful remediation run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE_RUN_ID: ${{ inputs.state-run-id }}
+          VS_APP_PRIVATE_KEY: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+        run: scripts/restore-e2e-state.sh
+      - name: Generate a token that can close issues
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.VULN_SENTINEL_APP_ID }}
+          private-key: ${{ secrets.VULN_SENTINEL_APP_PRIVATE_KEY }}
+          owner: dennislee928
+          repositories: vuln-sentinel-e2e-lab
+          permission-contents: read
+          permission-pull-requests: read
+          permission-checks: read
+          permission-issues: write
+      - name: Verify merged default branch and close resolved issue
+        env:
+          VS_TOKEN: ${{ steps.bot.outputs.token }}
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check-remediation-e2e.py before-verify
+          target/release/vuln-sentinel verify $ARGS
+          python3 scripts/check-remediation-e2e.py verified
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: remediation-e2e-verified-state
+          path: state/findings.json
+          if-no-files-found: error

@@ -9,7 +9,7 @@ on:
         options: ['1', '2', '3', '4']
         default: '1'
       phase:
-        description: scan = dry run; fix = open gated fix PRs; verify = rescan after human merges
+        description: scan = dry run; fix = refused (see the first step); verify = rescan after human merges
         type: choice
         options: [scan, fix, verify]
         default: scan
@@ -37,6 +37,11 @@ jobs:
     env:
       VS_AUTH_MODE: app
     steps:
+      - name: Refuse the fix phase
+        if: inputs.phase == 'fix'
+        run: |
+          echo "::error::This job would run repository code while holding the write token. Use the separate jobs of fix-target.yml (Fix Bot) instead."
+          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
@@ -111,10 +116,6 @@ jobs:
           case "$PHASE" in
             scan)   vs scan --repos "$ALL" --dry-run
                     vs fix --repos "$FIX" --dry-run --max-fix-repos "$COUNT" ;;
-            fix)    vs scan --repos "$ALL"
-                    vs ticket --repos "$ALL"
-                    vs fix --repos "$FIX" --max-fix-repos "$COUNT"
-                    vs ticket --repos "$ALL" ;;
             verify) vs verify --repos "$FIX" ;;
           esac
       - name: Assert fix PRs are Bot-authored, gated, not auto-merged

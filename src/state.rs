@@ -58,6 +58,10 @@ pub struct Tracked {
     pub pr: Option<PrRef>,
     pub fix_attempts: u32,
     pub note: Option<String>,
+    /// The owner closed its issue as "not planned": it is left as it is, on
+    /// purpose. Read from the issues on every ticket run, not decided here.
+    #[serde(default)]
+    pub accepted: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -210,6 +214,7 @@ impl State {
                             pr: None,
                             fix_attempts: 0,
                             note: None,
+                            accepted: false,
                         },
                     );
                     r.new += 1;

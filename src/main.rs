@@ -56,6 +56,8 @@ enum Cmd {
     Archive,
     /// Run the whole pipeline.
     Run,
+    /// Check that the token belongs to the App. Writes nothing.
+    CheckIdentity,
     /// Report which scan targets the GitHub App can see and remediate.
     /// Needs a PAT in --token plus the App id and private key.
     Coverage,
@@ -581,6 +583,11 @@ async fn main() -> Result<()> {
     if cli.cmd.writes_to_github() && !app.opts.dry_run {
         identity::require_bot_writer(&app.gh, app.opts.allow_user_writes).await?;
     }
+    if matches!(cli.cmd, Cmd::CheckIdentity) {
+        identity::require_bot_writer(&app.gh, false).await?;
+        println!("the token belongs to {}; fix commits are authored and committed by it", identity::BOT_LOGIN);
+        return Ok(());
+    }
     app.purge_private(cli.cmd).await?;
     match cli.cmd {
         Cmd::Collect => app.collect().await?,
@@ -599,6 +606,7 @@ async fn main() -> Result<()> {
         Cmd::Archive => app.archive().await?,
         Cmd::Run => app.run().await?,
         Cmd::Coverage => app.coverage().await?,
+        Cmd::CheckIdentity => unreachable!("handled above"),
         Cmd::StateSign { .. } | Cmd::StateVerify { .. } => unreachable!("handled before a token is needed"),
     }
     Ok(())
@@ -618,7 +626,7 @@ mod cli_tests {
             assert!(!cli.opts.allow_user_writes);
             assert!(cli.cmd.writes_to_github(), "{mode}");
         }
-        for mode in ["collect", "scan", "coverage", "fix-build"] {
+        for mode in ["collect", "scan", "coverage", "fix-build", "check-identity"] {
             assert!(!Cli::try_parse_from(["vuln-sentinel", mode]).unwrap().cmd.writes_to_github(), "{mode}");
         }
         assert!(Cli::try_parse_from(["vuln-sentinel", "fix", "--allow-user-writes"]).unwrap().opts.allow_user_writes);
