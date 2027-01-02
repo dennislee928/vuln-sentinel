@@ -159,6 +159,8 @@ class DailyTargets(unittest.TestCase):
         lines = "o/r go=1.26\no/r scan-only\n"
         ok, _ = self.run_rollout(lines, "merge-gate-e2e.yml", "target", {"REPO": "o/r"})
         self.assertFalse(ok)
+        ok, _ = self.run_rollout("o/r scan-only\no/r\n", "merge-gate-e2e.yml", "target", {"REPO": "o/r"})
+        self.assertFalse(ok, "in either order")
         ok, _ = self.run_rollout("o/r go=1.26\no/r go=1.25\n", "merge-gate-e2e.yml", "target", {"REPO": "dennislee928/lab"})
         self.assertFalse(ok, "two versions for one repository")
 

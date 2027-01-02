@@ -454,7 +454,7 @@ fn go_mod(before: &str, after: &str, max_go: Option<&str>) -> Result<()> {
     // `go` drops a `toolchain` line that a raised `go` directive makes empty:
     // one naming a release no newer than it. Any other change to it is refused.
     let mut rest = old.rest.clone();
-    if cmp_versions(&new.go, &old.go) == Ordering::Greater && !new.rest.iter().any(|d| d.starts_with("toolchain ")) {
+    if cmp_versions(&new.go, &old.go) == Ordering::Greater {
         rest.retain(|d| {
             let release = d.strip_prefix("toolchain go").filter(|v| go_numbers(v).is_some());
             release.is_none_or(|v| cmp_versions(v, &new.go) == Ordering::Greater)
