@@ -1808,15 +1808,24 @@ async fn on_base(gh: &GitHub, repo: &Repo, head: &str, compared: &Value) -> Resu
                 return Ok(false);
             }
         }
-        // Nor while it has a version, older than what the pull request leaves, of
-        // a package the pull request changes: it may be one it would replace.
         let changed: BTreeSet<_> = before.symmetric_difference(after).map(|(ecosystem, package, _)| (ecosystem, package)).collect();
-        let older = now.difference(after).any(|(ecosystem, package, version)| {
-            let mut left = after.iter().filter(|(e, p, _)| (e, p) == (ecosystem, package)).peekable();
-            changed.contains(&(ecosystem, package)) && (left.peek().is_none() || left.any(|(_, _, to)| cmp_versions(version, to).is_lt()))
-        });
-        if older {
-            return Ok(false);
+        for &(ecosystem, package) in &changed {
+            let [left, had, has] = [after, before, now]
+                .map(|side| side.iter().filter(|(e, p, _)| (e, p) == (ecosystem, package)).map(|(_, _, v)| v).collect::<Vec<_>>());
+            // Nor when it no longer says which version it has of a package the
+            // pull request leaves: the pin may be in an included file, or a range.
+            if has.is_empty() && !left.is_empty() {
+                return Ok(false);
+            }
+            // Nor while it has a version, older than what the pull request leaves:
+            // it may be one it would replace. A version at or past one the pull
+            // request adds, on the same line, has replaced it already.
+            let same_line = |a: &str, b: &str| compat_line(ecosystem, a) == compat_line(ecosystem, b);
+            let superseded = |v: &str| left.iter().any(|to| !had.contains(to) && same_line(v, to) && cmp_versions(v, to).is_ge());
+            let older = has.iter().filter(|v| !left.contains(v) && !superseded(v));
+            if older.into_iter().any(|v| left.is_empty() || left.iter().any(|to| cmp_versions(v, to).is_lt())) {
+                return Ok(false);
+            }
         }
     }
     Ok(upgrades)
@@ -3383,10 +3392,11 @@ mod tests {
     /// no state. Returns what was written.
     async fn tidied(case: Tidy) -> Vec<String> {
         use crate::github::tests::mock_with;
+        // No version at all: the file no longer names the package.
         let lock = |versions: &str| {
             let source = "registry+https://github.com/rust-lang/crates.io-index";
             let package = |v| format!("[[package]]\nname = \"serde_json\"\nversion = \"{v}\"\nsource = \"{source}\"\n");
-            versions.split(',').map(package).collect::<String>()
+            format!("version = 3\n{}", versions.split(',').filter(|v| !v.is_empty()).map(package).collect::<String>())
         };
         let text = |t: String| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{t}", t.len());
         let pr = json!([{"number": 16, "node_id": "PR_16", "auto_merge": {}, "user": {"login": case.author},
@@ -3486,6 +3496,19 @@ mod tests {
             let wrote = tidied(Tidy { before, after, main, ..MERGED_BY_HAND }).await;
             assert!(wrote.len() == 1 && wrote[0].contains("disablePullRequestAutoMerge"), "{main}: {wrote:?}");
         }
+    }
+
+    /// The pin may have moved into an included file, or become a range.
+    #[tokio::test]
+    async fn a_fix_pr_stays_when_main_no_longer_says_which_version_it_has() {
+        let wrote = tidied(Tidy { main: "", ..MERGED_BY_HAND }).await;
+        assert!(wrote.len() == 1 && wrote[0].contains("disablePullRequestAutoMerge"), "{wrote:?}");
+    }
+
+    #[tokio::test]
+    async fn a_newer_line_the_fix_pr_leaves_alone_does_not_hold_it_open() {
+        let wrote = tidied(Tidy { before: "1.0.154,2.0.0", after: "1.0.157,2.0.0", main: "1.0.160,2.0.0", ..MERGED_BY_HAND }).await;
+        assert!(wrote.len() == 3 && wrote[2].contains("closed"), "{wrote:?}");
     }
 
     #[tokio::test]
