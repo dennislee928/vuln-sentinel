@@ -24,7 +24,8 @@ use feeds::{Collection, FeedCtx};
 use github::GitHub;
 use state::State;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(version, about = "Daily vulnerability intel → exposure scan → tickets → auto-fix → archive")]
@@ -431,6 +432,9 @@ impl App {
         let cfg = self.fix_cfg();
         let st = fix::run_stage(&self.gh, &mut self.state, &repos, &cfg, stage).await?;
         tracing::info!("fix: {st:?}");
+        if !self.opts.dry_run && !matches!(stage, fix::Stage::Build(_)) {
+            summary("Fix results", &st.report);
+        }
         // The push job keeps the state; what a fix job changed is thrown away.
         if !matches!(stage, fix::Stage::Build(_)) {
             self.save_state()?;
@@ -533,6 +537,21 @@ impl App {
     }
 }
 
+/// Add a section to the job summary when running inside GitHub Actions.
+fn summary(title: &str, lines: &[String]) {
+    if let Ok(p) = std::env::var("GITHUB_STEP_SUMMARY") {
+        append_summary(Path::new(&p), title, lines);
+    }
+}
+
+fn append_summary(path: &Path, title: &str, lines: &[String]) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let body = if lines.is_empty() { "- no upgrade results to report".to_string() } else { lines.join("\n") };
+        let _ = writeln!(f, "### {title}\n\n{body}\n");
+    }
+}
+
 /// Write a step output when running inside GitHub Actions.
 pub fn output(key: &str, value: &str) {
     if let Ok(p) = std::env::var("GITHUB_OUTPUT") {
@@ -556,11 +575,42 @@ fn signed_state_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
+/// One log entry on stderr. The Actions runner reads a line that starts with
+/// `::`, or holds `##[`, as a command, and entries quote lock files and tools.
+fn log_text(text: &str) -> String {
+    let text = text.trim_end_matches('\n').replace('\r', "\n").replace("##[", "## [").replace('\n', "\n| ");
+    format!("{text}\n")
+}
+
+struct Log;
+
+impl std::io::Write for Log {
+    // The log layer writes each entry in one call.
+    fn write(&mut self, entry: &[u8]) -> std::io::Result<usize> {
+        std::io::stderr().write_all(log_text(&String::from_utf8_lossy(entry)).as_bytes())?;
+        Ok(entry.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match start().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprint!("{}", log_text(&format!("Error: {e:?}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn start() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_writer(std::io::stderr)
+        .with_writer(|| Log)
         .init();
     let cli = Cli::parse();
     if signed_state_command(&cli)? {
@@ -620,6 +670,12 @@ mod e2e;
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn a_log_entry_holds_no_workflow_command() {
+        let entry = log_text("INFO a ##[error]x\n::error::y\r  ::add-mask::z\n");
+        assert_eq!(entry, "INFO a ## [error]x\n| ::error::y\n|   ::add-mask::z\n");
+    }
 
     #[test]
     fn user_writes_are_off_by_default_and_write_commands_are_guarded() {
@@ -857,5 +913,15 @@ mod cli_tests {
             assert!(!Cli::try_parse_from(["vuln-sentinel", mode, "--merge-without-checks"]).unwrap().opts.auto_merge);
             assert!(Cli::try_parse_from(["vuln-sentinel", mode, "--auto-merge", "true"]).unwrap().opts.auto_merge);
         }
+    }
+
+    #[test]
+    fn the_job_summary_gets_the_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary");
+        append_summary(&path, "Fix results", &["- a".into(), "- b".into()]);
+        append_summary(&path, "Fix results", &[]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "### Fix results\n\n- a\n- b\n\n### Fix results\n\n- no upgrade results to report\n\n");
     }
 }

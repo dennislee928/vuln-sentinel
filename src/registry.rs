@@ -4,7 +4,6 @@
 //! version, and the upgraded package must require it, directly or through other
 //! added releases.
 use crate::github::GitHub;
-use crate::model::compat_line;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -76,9 +75,9 @@ pub async fn check_added(gh: &GitHub, path: &str, before: &str, after: &str, pac
     // From the upgraded package, through what the registry says each one asks for.
     let mut reached = BTreeSet::new();
     let mut queue = Vec::new();
-    // Only the upgraded release itself starts the walk, not another major of it.
-    let ecosystem = if cargo { "crates.io" } else { "npm" };
-    let upgraded = |v: &str| order(v, target) != Ordering::Less && compat_line(ecosystem, v) == compat_line(ecosystem, target);
+    // Only the upgraded release itself starts the walk: what `^target` takes, so
+    // neither another major of it nor a prerelease of some later version.
+    let upgraded = |v: &str| v == target || satisfies(v, &format!("^{target}"), cargo);
     for key in new.keys().filter(|(n, v)| n == package && upgraded(v)) {
         reached.insert(key);
         let asks = match wanted.get(key) {
@@ -578,5 +577,18 @@ mod tests {
         };
         let why = refusal(with_next, add).await;
         assert!(why.contains("p 2.0.0 is added, but p 1.0.1 does not require it"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_prerelease_of_a_later_version_does_not_start_the_walk() {
+        let mut with_pre = docs(json!({}));
+        with_pre.push(("/p/1.9.0-x.1", published("p", "1.9.0-x.1", json!({}))));
+        let add = |after: &mut Vec<(String, Value)>| {
+            let mut pre = locked("p", "1.9.0-x.1");
+            pre.0 = "node_modules/q/node_modules/p".into();
+            after.push(pre);
+        };
+        let why = refusal(with_pre, add).await;
+        assert!(why.contains("p 1.9.0-x.1 is added, but p 1.0.1 does not require it"), "{why}");
     }
 }

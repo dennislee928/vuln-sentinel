@@ -110,6 +110,13 @@ class DailyTargets(unittest.TestCase):
             code, _ = self.run_step("fix-target.yml", "target", {"TARGET": repo})
             self.assertEqual(code == 0, repo in self.FOUR, repo)
 
+    def test_a_name_that_looks_like_an_option_is_only_a_name(self):
+        script = step_script("merge-gate-e2e.yml", "target")
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                                env={**os.environ, "REPO": "-v/x", "GITHUB_OUTPUT": os.devnull})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+
     def test_probe_pull_requests_stay_off_scan_only_repositories_but_the_lab(self):
         lab = "dennislee928/vuln-sentinel-e2e-lab"
         for repo in self.listed():
