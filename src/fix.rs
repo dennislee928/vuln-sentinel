@@ -1808,6 +1808,16 @@ async fn on_base(gh: &GitHub, repo: &Repo, head: &str, compared: &Value) -> Resu
                 return Ok(false);
             }
         }
+        // Nor while it has a version, older than what the pull request leaves, of
+        // a package the pull request changes: it may be one it would replace.
+        let changed: BTreeSet<_> = before.symmetric_difference(after).map(|(ecosystem, package, _)| (ecosystem, package)).collect();
+        let older = now.difference(after).any(|(ecosystem, package, version)| {
+            let mut left = after.iter().filter(|(e, p, _)| (e, p) == (ecosystem, package)).peekable();
+            changed.contains(&(ecosystem, package)) && (left.peek().is_none() || left.any(|(_, _, to)| cmp_versions(version, to).is_lt()))
+        });
+        if older {
+            return Ok(false);
+        }
     }
     Ok(upgrades)
 }
@@ -3461,6 +3471,21 @@ mod tests {
             assert!(wrote.len() == 1 && wrote[0].contains("disablePullRequestAutoMerge"), "{wrote:?}");
         }
         assert!(tidied(Tidy { author: "dennislee928", ..MERGED_BY_HAND }).await.is_empty(), "a person's");
+    }
+
+    #[tokio::test]
+    async fn a_fix_pr_stays_while_main_holds_a_version_it_would_have_replaced() {
+        for (before, after, main) in [
+            // Two versions become one, and main has neither of the two.
+            ("1.0.154,1.0.157", "1.0.157", "1.0.155"),
+            // A new major, and main moved only within the old one.
+            ("1.4.0", "2.0.0", "1.5.0"),
+            // Main has the new version and still an old one beside it.
+            ("1.0.154", "1.0.157", "1.0.155,1.0.157"),
+        ] {
+            let wrote = tidied(Tidy { before, after, main, ..MERGED_BY_HAND }).await;
+            assert!(wrote.len() == 1 && wrote[0].contains("disablePullRequestAutoMerge"), "{main}: {wrote:?}");
+        }
     }
 
     #[tokio::test]
