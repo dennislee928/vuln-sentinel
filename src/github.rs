@@ -18,6 +18,9 @@ pub struct GitHub {
     pub(crate) git: Option<String>,
     #[cfg(test)]
     pub(crate) osv: Option<String>,
+    /// Test double for the npm registry and the crates.io index.
+    #[cfg(test)]
+    pub(crate) registry: Option<String>,
 }
 
 impl GitHub {
@@ -31,6 +34,8 @@ impl GitHub {
             git: None,
             #[cfg(test)]
             osv: None,
+            #[cfg(test)]
+            registry: None,
         }
     }
 
@@ -54,6 +59,46 @@ impl GitHub {
             return base;
         }
         "https://api.osv.dev"
+    }
+
+    pub fn npm_registry(&self) -> String {
+        self.registry_or(crate::verify::NPM_REGISTRY)
+    }
+
+    pub fn crates_index(&self) -> String {
+        self.registry_or("https://index.crates.io")
+    }
+
+    fn registry_or(&self, real: &str) -> String {
+        // A test that names no registry reaches none.
+        #[cfg(test)]
+        let real = {
+            let _ = real;
+            self.registry.as_deref().unwrap_or("http://127.0.0.1:9")
+        };
+        real.to_string()
+    }
+
+    /// GET from a public registry, which is never shown the token. `None` if it
+    /// has no such thing; an error if it could not be asked.
+    pub async fn public_get(&self, url: &str) -> Result<Option<String>> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let sent = async {
+                let r = self.http.get(url).timeout(Duration::from_secs(30)).send().await?;
+                match r.status() {
+                    StatusCode::NOT_FOUND => Ok(None),
+                    s if s.is_success() => Ok(Some(r.text().await?)),
+                    s => bail!("HTTP {s}"),
+                }
+            };
+            match sent.await {
+                Ok(found) => return Ok(found),
+                Err(e) if tries == 3 => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 2000 })).await,
+            }
+        }
     }
 
     pub fn token(&self) -> &str {

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_INDEX: u64 = 1 << 20;
 const MAX_FILE: u64 = 20 << 20;
-const MAX_TOTAL: u64 = 60 << 20;
-const MAX_FILES: usize = 500;
+pub(crate) const MAX_TOTAL: u64 = 60 << 20;
+pub(crate) const MAX_FILES: usize = 500;
 
 /// The manifest and lock file changes of one package upgrade (`None` = deleted).
 #[derive(Debug, Default)]
@@ -59,6 +59,13 @@ fn read_plain(path: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 impl Bundle {
+    /// Whether `files` more would still be read back.
+    pub fn has_room(&self, files: &[(String, Option<Vec<u8>>)]) -> bool {
+        let all = || self.steps.iter().flat_map(|s| &s.files).chain(files);
+        let bytes: usize = all().filter_map(|(_, c)| c.as_ref()).map(Vec::len).sum();
+        all().count() <= MAX_FILES && bytes as u64 <= MAX_TOTAL
+    }
+
     pub fn write(&self, dir: &Path, repo: &str) -> Result<()> {
         let dir = repo_dir(dir, repo);
         std::fs::create_dir_all(&dir)?;

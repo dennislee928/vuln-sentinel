@@ -8,6 +8,7 @@ mod github;
 mod identity;
 mod model;
 mod privacy;
+mod registry;
 mod report;
 mod repos;
 mod scan;

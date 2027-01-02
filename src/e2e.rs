@@ -32,6 +32,7 @@ impl Fake {
         let body: Value = serde_json::from_str(body).unwrap_or_default();
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let reply = match (method, parts.as_slice()) {
+            ("GET", ["repos", _, _, "issues", _, "comments"]) => json!([]),
             ("POST", ["v1", "querybatch"]) => {
                 let hit = |q: &Value| if q["version"] == "1.0.0" { json!({"vulns": [{"id": "GHSA-test"}]}) } else { json!({}) };
                 json!({"results": body["queries"].as_array().unwrap().iter().map(hit).collect::<Vec<_>>()})

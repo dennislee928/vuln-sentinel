@@ -120,8 +120,18 @@ The split run is also stricter about what it accepts. `yarn.lock`, `pnpm-lock.ya
 - A new package comes from the public registry with an integrity value. A new npm package may not declare a `bin`.
 - A dependency is asked for by a version range: no path, archive, URL, alias or tag.
 - Go takes no new module.
+- Every release a lock file gains (`name@version`, also a new version of a known package) is looked up in the official npm registry or crates.io index. Its name, version and integrity value must be the registry's, and the upgraded package must require it, directly or through other new releases. The pull request lists them.
+- An npm release that the registry shows with an install script or a `binding.gyp` is refused, unless the lock file already had an install script for that package.
+- A package from a private registry cannot be checked, so an upgrade that adds a release of one is left to a person. Its name is not sent to the public registry.
+- If a registry cannot be reached, nothing that needs it is pushed, no attempt is used, and an open fix PR is left as it is.
 
-None of these rules apply to `fix` or `run`.
+For Cargo, the index says nothing about `build.rs` or procedural macros, which both run when a crate is built: a new crate cannot be checked for them.
+
+A refused upgrade takes no place in `max-fix-groups`. None of these rules apply to `fix` or `run`.
+
+### In the target repository
+
+A fix PR runs the target's CI before anyone has reviewed it. Install there with `npm ci --ignore-scripts`, so a dependency's install script does not run, and give that workflow no secret and a read-only token. Run the build steps a package really needs explicitly.
 
 [`.github/workflows/fix-target.yml`](.github/workflows/fix-target.yml) is a complete example. A private target needs a read-only token limited to that repository for the first job; do not mint it there from the App key. The PR still contains what the fixers produced, so review it before merging.
 
@@ -132,7 +142,7 @@ collect ─► scan ─► ticket ─► fix ─► (wait) ─► verify ─► 
                                      ▲________________________________│ every 4h
 ```
 
-A day is archived once every finding first seen on it is resolved, meaning it no longer appears on the default branch. `archive/{date}/` then holds `report.md`, `advisories.json`, `findings.json`, `metrics.json` and `metrics.md`: counts per source and severity, tickets, PRs, auto-merges, and mean/max time to resolve.
+A day is archived once every finding first seen on it is resolved, meaning it no longer appears on the default branch. An issue that cannot be closed because its repository is archived or has issues switched off does not hold its day: it stays recorded as open, the tracker lists it, and it is closed once that changes. `archive/{date}/` then holds `report.md`, `advisories.json`, `findings.json`, `metrics.json` and `metrics.md`: counts per source and severity, tickets, PRs, auto-merges, and mean/max time to resolve.
 
 ## Inputs
 

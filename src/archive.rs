@@ -129,7 +129,7 @@ pub fn archivable(state: &State) -> Vec<String> {
     // An issue with nothing left to report that is still open was not closed yet.
     // Archiving would forget it, and the close would never be tried again.
     let unclosed =
-        |t: &crate::state::Tracked| t.issue.as_ref().is_some_and(|i| i.open || i.comment_due) && !unresolved.contains(&t.group());
+        |t: &crate::state::Tracked| t.issue.as_ref().is_some_and(crate::state::IssueRef::awaited) && !unresolved.contains(&t.group());
     state
         .days
         .iter()
@@ -171,8 +171,9 @@ pub fn archive_day(state: &mut State, date: &str, report_dir: &Path, archive_dir
     let day = state.days.entry(date.to_string()).or_default();
     day.archived = true;
     day.archived_at = Some(now);
-    // Resolved findings now live in the archive; drop them from active state.
-    state.findings.retain(|_, t| !(t.day == date && t.status == Status::Resolved));
+    // Resolved findings now live in the archive; drop them from active state,
+    // except those whose issue is still open and is closed once it can be.
+    state.findings.retain(|_, t| !(t.day == date && t.status == Status::Resolved) || t.issue.as_ref().is_some_and(|i| i.unclosable));
     Ok(())
 }
 
