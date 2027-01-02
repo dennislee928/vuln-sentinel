@@ -1,24 +1,33 @@
 //! Markdown rendering of the daily report.
 use crate::feeds::{Collection, FeedStatus};
-use crate::model::Advisory;
+use crate::model::{code, known_severity, safe_id, Advisory};
 use crate::state::{State, Status, Tracked};
 use crate::ticket::{target_version, top_severity};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// Outside text in a table cell: one piece of code, without the pipe that would
+/// add a column.
 fn cell(s: &str, max: usize) -> String {
-    let s = s.replace('|', "\\|").replace(['\n', '\r'], " ");
+    if s.is_empty() {
+        return String::new();
+    }
+    let s = s.replace('|', " ");
     if s.chars().count() > max {
-        format!("{}…", s.chars().take(max).collect::<String>())
+        code(&format!("{}…", s.chars().take(max).collect::<String>()))
     } else {
-        s
+        code(&s)
     }
 }
 
 fn adv_link(a: &Advisory) -> String {
-    match &a.url {
-        Some(u) => format!("[{}]({u})", a.id),
-        None => a.id.clone(),
+    // Nothing that would end the address and go on as Markdown.
+    let plain = |u: &&String| {
+        (u.starts_with("https://") || u.starts_with("http://")) && u.chars().all(|c| c.is_ascii_graphic() && !"()<>[]|`\\\"".contains(c))
+    };
+    match a.url.as_ref().filter(plain) {
+        Some(u) => format!("[{}]({u})", safe_id(&a.id)),
+        None => code(&safe_id(&a.id)),
     }
 }
 
@@ -97,8 +106,8 @@ pub fn render(date: &str, c: &Collection, state: &State) -> String {
                 .map(|t| {
                     format!(
                         "[{}](https://osv.dev/vulnerability/{}){}",
-                        t.finding.vuln_id,
-                        t.finding.vuln_id,
+                        safe_id(&t.finding.vuln_id),
+                        safe_id(&t.finding.vuln_id),
                         if t.finding.new_today { "⭐" } else { "" }
                     )
                 })
@@ -108,12 +117,12 @@ pub fn render(date: &str, c: &Collection, state: &State) -> String {
             let shown = if ids.len() > 4 { format!("{} +{}", ids[..4].join(" "), ids.len() - 4) } else { ids.join(" ") };
             let _ = writeln!(
                 md,
-                "| {status} | `{}` | `{}` ({}) | {} | {} | {} | {} | {} | {} |",
+                "| {status} | `{}` | {} ({}) | {} | {} | {} | {} | {} | {} |",
                 f.repo,
-                f.package,
+                cell(&f.package, 214),
                 f.ecosystem,
                 cell(&versions.join(", "), 40),
-                target_version(&v).unwrap_or_else(|| "—".into()),
+                target_version(&v).map_or("—".into(), |t| cell(&t, 40)),
                 shown,
                 top_severity(&v),
                 v.iter().find_map(|t| t.issue.as_ref()).map(|i| format!("[#{}]({})", i.number, i.url)).unwrap_or_default(),
@@ -160,11 +169,69 @@ pub fn render(date: &str, c: &Collection, state: &State) -> String {
             md,
             "| {} | {} | {} | {} | {} |",
             adv_link(a),
-            a.severity.as_deref().unwrap_or("?"),
+            known_severity(a.severity.as_deref()),
             a.sources.iter().cloned().collect::<Vec<_>>().join(", "),
             cell(&pkgs.join(", "), 80),
             cell(&a.title, 140)
         );
     }
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feeds::FeedResult;
+    use crate::model::{outside_code, Finding, PkgRef, HOSTILE};
+
+    #[test]
+    fn outside_text_is_quoted_in_the_daily_report() {
+        let mut a = Advisory::new("NVD", HOSTILE);
+        a.title = HOSTILE.into();
+        a.severity = Some(HOSTILE.into());
+        a.url = Some("https://e.example/x) ![i](http://10.0.0.1/y".into());
+        a.aliases.insert(HOSTILE.into());
+        a.exploits.insert(HOSTILE.into());
+        a.packages.insert(PkgRef { ecosystem: HOSTILE.into(), name: HOSTILE.into() });
+        let mut linked = Advisory::new("NVD", "CVE-2026-1");
+        linked.url = Some("https://nvd.nist.gov/vuln/detail/CVE-2026-1".into());
+        let mut hostile_link = Advisory::new("NVD", "x](http://e) <img>");
+        hostile_link.url = Some("https://osv.dev/vulnerability/x".into());
+        let feed = FeedResult { source: "NVD".into(), status: FeedStatus::Error { message: HOSTILE.into() } };
+        let c = Collection { since: None, until: None, feeds: vec![feed], advisories: vec![a, linked, hostile_link] };
+        let finding = Finding {
+            repo: "o/r".into(),
+            file: "go.mod".into(),
+            ecosystem: "Go".into(),
+            package: HOSTILE.into(),
+            version: HOSTILE.into(),
+            vuln_id: HOSTILE.into(),
+            aliases: vec![],
+            summary: String::new(),
+            severity: None,
+            fixed: Some(HOSTILE.into()),
+            new_today: false,
+        };
+        let mut state = State::default();
+        state.reconcile(&[finding], &Default::default(), "2026-10-28", chrono::Utc::now());
+        let md = render("2026-10-28", &c, &state);
+        assert!(md.contains("[CVE-2026-1](https://nvd.nist.gov/vuln/detail/CVE-2026-1)"), "{md}");
+        assert!(md.contains("| [xhttp:eimg](https://osv.dev/vulnerability/x) |"), "{md}");
+        let shown = outside_code(&md);
+        for bad in ["<img", "](http://e", "![", "10.0.0.1", "www.", "@someone", "::error"] {
+            // An id that is link text keeps its letters, which render as text there.
+            let shown: String = shown
+                .split('[')
+                .map(|p| p.split_once("](https://osv.dev/").and_then(|link| link.1.split_once(')')).map_or(p, |rest| rest.1))
+                .collect();
+            assert!(!shown.contains(bad), "{bad} in {shown}");
+        }
+        // No cell has added a column.
+        for (heading, columns) in [("| Status | Repo", 9), ("| Advisory | Aliases", 3), ("| ID | Severity", 5)] {
+            let from = md.find(heading).unwrap();
+            for row in md[from..].lines().take_while(|l| l.starts_with('|') || l.contains(heading)) {
+                assert_eq!(row.matches('|').count(), columns + 1, "{row}");
+            }
+        }
+    }
 }
