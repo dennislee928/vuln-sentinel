@@ -38,6 +38,7 @@ jobs:
       owner: ${{ steps.target.outputs.owner }}
       name: ${{ steps.target.outputs.name }}
       sha256: ${{ steps.pack.outputs.sha256 }}
+      max-go: ${{ steps.target.outputs.max-go }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -55,6 +56,10 @@ jobs:
           line=$(grep -hvE '^\s*(#|$)' rollout/stage*.txt | awk -v r="$TARGET" '$1 == r' | head -1)
           [[ -n "$line" ]] || { echo "::error::$TARGET is not in rollout/stage*.txt"; exit 1; }
           [[ "$(awk '{print $2}' <<<"$line")" != "scan-only" ]] || { echo "::error::$TARGET is scan-only"; exit 1; }
+          # Optional `go=1.26`: the highest version a fix may raise a `go` directive to.
+          max_go=$(awk '{for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if ($i ~ /^go=/) print substr($i, 4) }}' <<<"$line")
+          [[ -z "$max_go" || "$max_go" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::bad go= for $TARGET"; exit 1; }
+          echo "max-go=$max_go" >> "$GITHUB_OUTPUT"
           echo "name=${TARGET##*/}" >> "$GITHUB_OUTPUT"
           echo "owner=${TARGET%%/*}" >> "$GITHUB_OUTPUT"
       - run: cargo build --release --locked
@@ -139,11 +144,13 @@ jobs:
       - name: Run the fixers
         env:
           VS_TOKEN: ${{ github.token }}
+          MAX_GO: ${{ needs.prepare.outputs.max-go }}
         run: |
           set -euo pipefail
           tar -xf prepared.tar
           env -u GITHUB_REPOSITORY target/release/vuln-sentinel fix-build --repos "$TARGET" --bundle-dir fix-bundle \
-            --fix-reviewers dennislee928 --max-fix-repos 1 --max-fix-groups 10 --max-fix-attempts 3
+            --fix-reviewers dennislee928 --max-fix-repos 1 --max-fix-groups 10 --max-fix-attempts 3 \
+            ${MAX_GO:+--max-go-version "$MAX_GO"}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -199,6 +206,7 @@ jobs:
       - name: Push, open or update the PR, ticket
         env:
           VS_TOKEN: ${{ steps.bot.outputs.token }}
+          MAX_GO: ${{ needs.prepare.outputs.max-go }}
         shell: bash
         run: |
           set -euo pipefail
@@ -208,7 +216,7 @@ jobs:
               --max-fix-repos 1 --max-fix-groups 10 --max-fix-attempts 3 --max-new-issues 20
           }
           rc=0
-          vs fix-push --bundle-dir fix-bundle || rc=$?
+          vs fix-push --bundle-dir fix-bundle ${MAX_GO:+--max-go-version "$MAX_GO"} || rc=$?
           vs ticket
           exit "$rc"
       - name: Assert fix PRs are Bot-authored, gated, not auto-merged

@@ -19,6 +19,8 @@ Per stage:
 
 Repos without CI cannot get a `required_status_checks` rule, so they stay scan-only until CI exists.
 
+**Go version.** A line may end in `go=1.26` (or `go=1.26.3`): a Go upgrade may then raise a `go` directive up to that version. Without it the directive may not rise. Take the value from the target's own CI and never go above it; where its modules are built with different versions, use the lowest. No target sets it today.
+
 **Private repositories are excluded.** The account's Actions plan can't run CI in private repos, so a fix PR could never pass the approval+CI gate. `fix-bot.yml` skips any target that isn't public; don't add private repos to a stage file.
 
 **Organizations** (BabyGrootCICD, Twister5-com-tw-Dev-dep, National-Cheng-Chi-University-DCT-Dep, Jest-Test-Team, cyber-security-dev-dep-mitake-com-tw, quantumworld-dpdns-io): each needs its own App installation, approved by an org owner. Each workflow token step must set `owner:` to that org, because an installation token covers a single account.
