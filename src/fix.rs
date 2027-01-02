@@ -31,6 +31,8 @@ pub const BUILD_BUDGET: Duration = Duration::from_secs(20 * 60);
 pub struct FixCfg {
     /// How long `fix-build` may spend on one repository.
     pub build_budget: Duration,
+    /// See [`verify::Upgrade::max_go`]. Unset, no `go` directive rises.
+    pub max_go: Option<String>,
     pub dry_run: bool,
     /// Merge fix PRs once every reviewer approved and CI passes.
     pub auto_merge: bool,
@@ -428,6 +430,16 @@ fn outcome(applied: bool, vuln_gone: bool, changed: bool, continuing_pr: bool) -
     }
 }
 
+/// Refuses a `go` directive the upgrade raised past `max_go`.
+fn go_rise(before: Option<&str>, after: Option<&str>, max_go: Option<&str>) -> Result<()> {
+    if let (Some(b), Some(a)) = (before, after) {
+        if cmp_versions(a, b) == Ordering::Greater && !verify::go_allowed(b, a, max_go) {
+            bail!("the upgrade raises the module's `go` directive from {b} to {a}; a toolchain upgrade needs a human");
+        }
+    }
+    Ok(())
+}
+
 fn go_directive(gomod: &str) -> Option<String> {
     gomod.lines().find_map(|l| l.trim().strip_prefix("go ").map(|v| v.trim().to_string()))
 }
@@ -584,7 +596,7 @@ fn resolver_commands(kind: &str, name: &str, target: &str) -> Vec<Vec<String>> {
 }
 
 /// Apply one package bump in one lockfile's directory.
-async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()> {
+async fn apply(root: &Path, file: &str, g: &Group, old: &[String], max_go: Option<&str>) -> Result<()> {
     let path = root.join(file);
     let dir = path.parent().unwrap_or(root).to_path_buf();
     let (name, target) = (g.package.as_str(), g.target.as_str());
@@ -622,11 +634,7 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
             sh(&dir, "go", &["get", &format!("{name}@{target}")]).await?;
             sh(&dir, "go", &["mod", "tidy"]).await?;
             let after = go_directive(&std::fs::read_to_string(dir.join("go.mod"))?);
-            if let (Some(b), Some(a)) = (&before, &after) {
-                if cmp_versions(a, b) == Ordering::Greater {
-                    bail!("the upgrade raises the module's `go` directive from {b} to {a}; a toolchain upgrade needs a human");
-                }
-            }
+            go_rise(before.as_deref(), after.as_deref(), max_go)?;
         }
         "requirements" => {
             let c = std::fs::read_to_string(&path)?;
@@ -1081,7 +1089,7 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
                 continue;
             }
             let started = tokio::time::Instant::now();
-            let run = upgrade(gh, &dir, g, file, old, narrow);
+            let run = upgrade(gh, &dir, g, file, old, narrow, cfg.max_go.as_deref());
             let done = if narrow { tokio::time::timeout_at(deadline, run).await } else { Ok(run.await) };
             let Ok(done) = done else {
                 tracing::warn!("{name}: out of time at {} in {file}; the other upgrades wait", g.package);
@@ -1135,7 +1143,8 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
 /// or why it failed. The clone keeps only an accepted change when `narrow`.
 type Upgraded = std::result::Result<(Vec<(String, Option<Vec<u8>>)>, bool), String>;
 
-async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String], narrow: bool) -> Result<Upgraded> {
+#[allow(clippy::too_many_arguments)]
+async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String], narrow: bool, max_go: Option<&str>) -> Result<Upgraded> {
     #[cfg(test)]
     if let Some((_, time)) = SLOW.get().into_iter().flatten().find(|(p, _)| *p == g.package) {
         if let Some(content) = HALFWAY.get() {
@@ -1144,7 +1153,7 @@ async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String],
         tokio::time::sleep(Duration::from_secs(*time)).await;
     }
     let before = lines_in(dir, file, g);
-    let mut res = apply(dir, file, g, old).await;
+    let mut res = apply(dir, file, g, old, max_go).await;
     if res.is_ok() && !same_lines(&before, &lines_in(dir, file, g)) {
         res = Err(anyhow::anyhow!("the package manager changed which major versions of {} are installed", g.package));
     }
@@ -1175,7 +1184,7 @@ async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String],
     if narrow {
         sh(dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
         let step = Step { key: g.key.clone(), line: g.line.clone(), file: file.to_string(), files: files.clone() };
-        if accept_step(gh, dir, &step, g, file, old).await.is_ok() {
+        if accept_step(gh, dir, &step, g, file, old, max_go).await.is_ok() {
             apply_step(dir, &step).await?;
             sh(dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
             accepted = true;
@@ -1219,9 +1228,9 @@ fn needs_person(file: &str, why: &str) -> String {
 }
 
 /// What a step may change: files of the upgraded one, and in them versions only.
-fn check_step(clean: &Path, step: &Step, g: &Group, file: &str, old: &[String]) -> Result<()> {
+fn check_step(clean: &Path, step: &Step, g: &Group, file: &str, old: &[String], max_go: Option<&str>) -> Result<()> {
     let line = (lines_in(clean, file, g).len() > 1).then_some(g.line.as_str());
-    let upgrade = verify::Upgrade { package: &g.package, target: &g.target, old, line };
+    let upgrade = verify::Upgrade { package: &g.package, target: &g.target, old, line, max_go };
     for (path, content) in &step.files {
         if !verify::belongs(file, path) {
             bail!("{path:?} is not part of the upgrade of {file}");
@@ -1242,8 +1251,17 @@ fn check_step(clean: &Path, step: &Step, g: &Group, file: &str, old: &[String]) 
 /// one again, then push and open or update the PR. No repository code runs here.
 /// [`check_step`], then the registry's word on every release the step adds to a
 /// lock file. Returns those releases.
-async fn accept_step(gh: &GitHub, clean: &Path, step: &Step, g: &Group, file: &str, old: &[String]) -> Result<Vec<String>> {
-    check_step(clean, step, g, file, old)?;
+#[allow(clippy::too_many_arguments)]
+async fn accept_step(
+    gh: &GitHub,
+    clean: &Path,
+    step: &Step,
+    g: &Group,
+    file: &str,
+    old: &[String],
+    max_go: Option<&str>,
+) -> Result<Vec<String>> {
+    check_step(clean, step, g, file, old, max_go)?;
     let mut added = Vec::new();
     for (path, content) in &step.files {
         let (Some(content), true) = (content, verify::belongs(file, path)) else { continue };
@@ -1313,7 +1331,7 @@ async fn publish(
             // A refused change is no attempt and no failure of the run: a person
             // takes over, and the upgrades after it are made without it.
             let checked = match step.filter(|_| split) {
-                Some(step) => accept_step(gh, &clean, step, g, file, old).await,
+                Some(step) => accept_step(gh, &clean, step, g, file, old, cfg.max_go.as_deref()).await,
                 None => Ok(Vec::new()),
             };
             if let Err(e) = &checked {
@@ -1972,6 +1990,7 @@ mod tests {
             bot_authored_only: false,
             close_legacy_prs: false,
             build_budget: BUILD_BUDGET,
+            max_go: None,
         };
         let queued = r#"{"state":"open","merged":false,"node_id":"PR_1","auto_merge":{"enabled_by":{}}}"#;
         let (gh, finish) = mock(vec![json_response(queued, ""), json_response(r#"{"data":{}}"#, "")]);
@@ -2133,6 +2152,7 @@ mod tests {
             bot_authored_only: false,
             close_legacy_prs: false,
             build_budget: BUILD_BUDGET,
+            max_go: None,
         }
     }
 
@@ -2569,7 +2589,7 @@ mod tests {
         let refused = |path: &str, content: Option<&str>| {
             let files = vec![(path.to_string(), content.map(|c| c.as_bytes().to_vec()))];
             let step = Step { key: "k".into(), line: "1".into(), file: "go.mod".into(), files };
-            format!("{:#}", check_step(dir.path(), &step, &g, "go.mod", &[]).unwrap_err())
+            format!("{:#}", check_step(dir.path(), &step, &g, "go.mod", &[], None).unwrap_err())
         };
         assert!(refused("go.sum", Some("")).contains("adds no file"));
         assert!(refused("go.mod", None).contains("deletes no file"));
@@ -3016,6 +3036,7 @@ mod tests {
             bot_authored_only: true,
             close_legacy_prs: false,
             build_budget: BUILD_BUDGET,
+            max_go: None,
         };
         assert!(assign_review(&gh, "o/r", &pr, "abc", &cfg).await.is_err());
         assert!(finish().is_empty());
@@ -3200,6 +3221,9 @@ mod tests {
         assert_eq!((before.as_str(), after.as_str()), ("1.21", "1.26.0"));
         assert_eq!(cmp_versions(&after, &before), Ordering::Greater);
         assert_eq!(go_directive("module x\n"), None);
+        assert!(go_rise(Some(&before), Some(&after), None).is_err());
+        assert!(go_rise(Some(&before), Some(&after), Some("1.25")).is_err());
+        assert!(go_rise(Some(&before), Some(&after), Some("1.26")).is_ok());
     }
 
     /// The comment a request posts.
@@ -3446,6 +3470,34 @@ mod tests {
             assert!(wrote.len() == 2 && posted(&wrote[1]) == HELD_NOTE, "{wrote:?}");
             let again = tidied(Tidy { said: Some(HELD_NOTE), ..case }).await;
             assert_eq!(again.len(), 1, "{again:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_push_stage_takes_a_raised_go_directive_only_up_to_the_version_set() {
+        for (max_go, taken) in [(None, false), (Some("1.25"), false), (Some("1.26"), true)] {
+            let root = tempfile::tempdir().unwrap();
+            let gomod = |go: &str, v: &str| format!("module m\n\ngo {go}\n\nrequire example.com/a v{v}\n");
+            let (remote, _) = seeded(root.path(), &[("go.mod", &gomod("1.25.0", "1.0.0"))]);
+            let base_sha = git(&remote, &["rev-parse", "main"]).trim().to_string();
+            let mut t = tracked("o/r", Status::Open, 0);
+            t.finding.package = "example.com/a".into();
+            let mut state = State::default();
+            state.findings.insert(t.finding.key(), t);
+            let step = Step {
+                key: "o/r|Go|example.com/a".into(),
+                line: "1".into(),
+                file: "go.mod".into(),
+                files: vec![("go.mod".into(), Some(gomod("1.26.0", "1.0.1").into_bytes()))],
+            };
+            let handed = root.path().join("handed");
+            Bundle { base_sha, steps: vec![step], ..Default::default() }.write(&handed, "o/r").unwrap();
+            let (mut gh, finish) = mock(if taken { opened_pr() } else { vec![json_response("[]", "")] });
+            gh.git = Some(format!("file://{}", root.path().display()));
+            let cfg = FixCfg { workdir: root.path().join("work"), max_go: max_go.map(str::to_string), ..cfg(false, &[]) };
+            run_stage(&gh, &mut state, &one_repo(), &cfg, Stage::Push(&handed)).await.unwrap();
+            finish();
+            assert_eq!(!git(&remote, &["branch", "--list", "fix"]).is_empty(), taken, "{max_go:?}");
         }
     }
 

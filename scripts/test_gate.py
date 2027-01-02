@@ -110,6 +110,21 @@ class DailyTargets(unittest.TestCase):
             code, _ = self.run_step("fix-target.yml", "target", {"TARGET": repo})
             self.assertEqual(code == 0, repo in self.FOUR, repo)
 
+    def test_a_target_can_name_the_highest_go_version(self):
+        script = step_script("fix-target.yml", "target")
+        for extra, expected in [("", ""), ("go=1.26", "1.26"), ("go=1.26.3 # ci", "1.26.3"), ("# go=1.26", ""),
+                                ("go=stable", None), ("go=1.26;x", None)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "rollout").mkdir()
+                (Path(tmp) / "rollout/stage1.txt").write_text(f"dennislee928/QASM {extra}\n")
+                out = Path(tmp) / "out"
+                out.touch()
+                env = {**os.environ, "TARGET": "dennislee928/QASM", "GITHUB_OUTPUT": str(out)}
+                result = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, expected is not None, extra)
+                if expected is not None:
+                    self.assertIn(f"max-go={expected}\n", out.read_text(), extra)
+
     def test_a_name_that_looks_like_an_option_is_only_a_name(self):
         script = step_script("merge-gate-e2e.yml", "target")
         result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,

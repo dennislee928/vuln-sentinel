@@ -151,6 +151,10 @@ pub struct Opts {
     /// Restrict fixes to these package names; scanning still reports all findings.
     #[arg(long, value_delimiter = ',', global = true)]
     fix_packages: Vec<String>,
+    /// Let a Go upgrade raise the `go` directive up to this version (`1.26` takes
+    /// every 1.26.x): what the target's CI uses. Unset, the directive may not rise.
+    #[arg(long, value_parser = go_version, global = true)]
+    max_go_version: Option<String>,
     /// `fix-build` writes here and `fix-push` reads from here.
     #[arg(long, default_value = "fix-bundle", global = true)]
     bundle_dir: PathBuf,
@@ -411,6 +415,7 @@ impl App {
             branch: self.opts.fix_branch.clone(),
             close_legacy_prs: self.opts.close_legacy_prs,
             build_budget: fix::BUILD_BUDGET,
+            max_go: self.opts.max_go_version.clone(),
             bot_authored_only: self.opts.auth_mode.as_deref() == Some("app"),
         }
     }
@@ -594,6 +599,10 @@ fn signed_state_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
+fn go_version(s: &str) -> Result<String, String> {
+    verify::go_numbers(s).map(|_| s.to_string()).ok_or_else(|| "not a Go version like 1.26 or 1.26.3".into())
+}
+
 /// One log entry on stderr. The Actions runner reads a line that starts with
 /// `::`, or holds `##[`, as a command, and entries quote lock files and tools.
 fn log_text(text: &str) -> String {
@@ -709,6 +718,16 @@ mod cli_tests {
         }]);
         app.verify().await.unwrap();
         assert!(finish()[0].starts_with("GET /repos/o/r/pulls?state=open"));
+    }
+
+    #[test]
+    fn the_go_version_set_reaches_the_fixer() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = GitHub::new(reqwest::Client::new(), "t".into());
+        assert_eq!(app(dir.path(), &["fix-push"], gh.clone()).fix_cfg().max_go, None);
+        let set = app(dir.path(), &["fix-push", "--max-go-version", "1.26"], gh);
+        assert_eq!(set.fix_cfg().max_go.as_deref(), Some("1.26"));
+        assert!(Cli::try_parse_from(["vuln-sentinel", "fix-push", "--max-go-version", "stable"]).is_err());
     }
 
     #[test]
