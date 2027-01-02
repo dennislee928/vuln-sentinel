@@ -61,13 +61,14 @@ jobs:
             *) echo "::error::owner $OWNER is not allowlisted"; exit 1 ;;
           esac
           f="rollout/stage${STAGE}.txt"
-          mine() { grep -vE '^\s*(#|$)' "$f" | awk -v o="$OWNER/" 'index($1, o) == 1'; }
+          targets=$(python3 -I scripts/rollout-targets.py "$f")
+          mine() { awk -v o="$OWNER/" 'index($1, o) == 1' <<<"$targets"; }
           all=$(mine | awk '{print $1}')
-          fix=$(mine | awk '$2 != "scan-only" {print $1}')
+          fix=$(mine | awk '$2 == "fix" {print $1}')
           [[ -n "$all" ]] || { echo "::error::no $OWNER targets in $f"; exit 1; }
           for r in $all; do [[ "$r" =~ ^${OWNER}/[A-Za-z0-9_.-]+$ ]] || { echo "bad target $r"; exit 1; }; done
-          echo "all=$(paste -sd, <<<"$all")" >> "$GITHUB_OUTPUT"
-          echo "fix=$(paste -sd, <<<"$fix")" >> "$GITHUB_OUTPUT"
+          echo "all=$(paste -sd, - <<<"$all")" >> "$GITHUB_OUTPUT"
+          echo "fix=$(paste -sd, - <<<"$fix")" >> "$GITHUB_OUTPUT"
           echo "names=$(sed 's|.*/||' <<<"$all" | paste -sd, -)" >> "$GITHUB_OUTPUT"
           echo "count=$(wc -l <<<"$fix" | tr -d ' ')" >> "$GITHUB_OUTPUT"
       - name: Restore state from fix run

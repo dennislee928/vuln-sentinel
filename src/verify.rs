@@ -451,7 +451,16 @@ pub fn go_allowed(old: &str, new: &str, max: Option<&str>) -> bool {
 /// is added: offline there is no telling whether the upgrade needs it.
 fn go_mod(before: &str, after: &str, max_go: Option<&str>) -> Result<()> {
     let (old, new) = (go_mod_parse(before)?, go_mod_parse(after)?);
-    ensure!(old.rest == new.rest, "only `require` lines may change: no replace, toolchain or other directive");
+    // `go` drops a `toolchain` line that a raised `go` directive makes empty:
+    // one naming a release no newer than it. Any other change to it is refused.
+    let mut rest = old.rest.clone();
+    if cmp_versions(&new.go, &old.go) == Ordering::Greater && !new.rest.iter().any(|d| d.starts_with("toolchain ")) {
+        rest.retain(|d| {
+            let release = d.strip_prefix("toolchain go").filter(|v| go_numbers(v).is_some());
+            release.is_none_or(|v| cmp_versions(v, &new.go) == Ordering::Greater)
+        });
+    }
+    ensure!(rest == new.rest, "only `require` lines may change: no replace, toolchain or other directive");
     ensure!(
         old.go == new.go || (!old.go.is_empty() && go_allowed(&old.go, &new.go, max_go)),
         "the `go` directive may not change, or rise past the version set for this repository"
@@ -809,6 +818,26 @@ mod tests {
         let upgrade = Upgrade { package: "github.com/a/p", target: "v1.0.1", old: &old, line: None, max_go: Some("1.26") };
         let toolchain = gomod("1.26.0", "v1.0.1") + "\ntoolchain go1.26.0\n";
         assert!(check("go.mod", &gomod("1.25.0", "v1.0.0"), &toolchain, &upgrade).is_err());
+        // A toolchain no newer than the raised directive is dropped by `go` itself.
+        let with = |go: &str, v: &str, toolchain: &str| gomod(go, v) + &format!("\ntoolchain {toolchain}\n");
+        let dropped =
+            |toolchain: &str, to: &str| check("go.mod", &with("1.25.0", "v1.0.0", toolchain), &gomod(to, "v1.0.1"), &upgrade).is_ok();
+        for (toolchain, to, allowed) in [
+            ("go1.25.3", "1.26.0", true),
+            ("go1.26.0", "1.26.0", true),
+            ("go1.26.1", "1.26.0", false),
+            ("go1.27.0", "1.26.0", false),
+            ("go1.26rc1", "1.26.0", false),
+            ("go1.25.3-custom", "1.26.0", false),
+            ("default", "1.26.0", false),
+            // The directive did not rise.
+            ("go1.25.0", "1.25.0", false),
+        ] {
+            assert_eq!(dropped(toolchain, to), allowed, "{toolchain} at go {to}");
+        }
+        // It may be dropped, not replaced.
+        let replaced = with("1.26.0", "v1.0.1", "go1.26.5");
+        assert!(check("go.mod", &with("1.25.0", "v1.0.0", "go1.25.3"), &replaced, &upgrade).is_err());
         // Without a directive none is added.
         assert!(check("go.mod", "module m\n", "module m\n\ngo 1.26\n", &upgrade).is_err());
     }

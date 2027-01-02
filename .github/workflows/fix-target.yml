@@ -53,12 +53,13 @@ jobs:
             dennislee928|BabyGrootCICD|Twister5-com-tw-Dev-dep|National-Cheng-Chi-University-DCT-Dep|Jest-Test-Team|cyber-security-dev-dep-mitake-com-tw|quantumworld-dpdns-io) ;;
             *) echo "::error::owner ${TARGET%%/*} is not an allowed owner"; exit 1 ;;
           esac
-          line=$(grep -hvE '^\s*(#|$)' rollout/stage*.txt | awk -v r="$TARGET" '$1 == r' | head -1)
+          targets=$(python3 -I scripts/rollout-targets.py)
+          line=$(awk -v r="$TARGET" '$1 == r' <<<"$targets")
           [[ -n "$line" ]] || { echo "::error::$TARGET is not in rollout/stage*.txt"; exit 1; }
-          [[ "$(awk '{print $2}' <<<"$line")" != "scan-only" ]] || { echo "::error::$TARGET is scan-only"; exit 1; }
+          read -r _ mode max_go <<<"$line"
+          [[ "$mode" == "fix" ]] || { echo "::error::$TARGET is scan-only"; exit 1; }
           # Optional `go=1.26`: the highest version a fix may raise a `go` directive to.
-          max_go=$(awk '{for (i = 2; i <= NF; i++) { if ($i ~ /^#/) break; if ($i ~ /^go=/) print substr($i, 4) }}' <<<"$line")
-          [[ -z "$max_go" || "$max_go" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::bad go= for $TARGET"; exit 1; }
+          [[ "$max_go" != "-" ]] || max_go=
           echo "max-go=$max_go" >> "$GITHUB_OUTPUT"
           echo "name=${TARGET##*/}" >> "$GITHUB_OUTPUT"
           echo "owner=${TARGET%%/*}" >> "$GITHUB_OUTPUT"

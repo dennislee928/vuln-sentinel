@@ -45,7 +45,7 @@ jobs:
           if [[ -n "$ONE" ]]; then
             list=$(jq -cn --arg r "$ONE" '[$r]')
           else
-            list=$(grep -hvE '^\s*(#|$)' rollout/stage*.txt | awk '$2 != "scan-only" {print $1}' | sort -u | jq -R . | jq -cs .)
+            list=$(python3 -I scripts/rollout-targets.py | awk '$2 == "fix" {print $1}' | sort -u | jq -R . | jq -cs .)
           fi
           # Private repositories are out of scope: their CI cannot run on this account's
           # Actions plan, so a fix PR could never pass the approval+CI gate.
