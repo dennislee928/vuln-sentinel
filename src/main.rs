@@ -25,6 +25,7 @@ use github::GitHub;
 use state::State;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(version, about = "Daily vulnerability intel → exposure scan → tickets → auto-fix → archive")]
@@ -574,11 +575,42 @@ fn signed_state_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
+/// One log entry on stderr. The Actions runner reads a line that starts with
+/// `::`, or holds `##[`, as a command, and entries quote lock files and tools.
+fn log_text(text: &str) -> String {
+    let text = text.trim_end_matches('\n').replace('\r', "\n").replace("##[", "## [").replace('\n', "\n| ");
+    format!("{text}\n")
+}
+
+struct Log;
+
+impl std::io::Write for Log {
+    // The log layer writes each entry in one call.
+    fn write(&mut self, entry: &[u8]) -> std::io::Result<usize> {
+        std::io::stderr().write_all(log_text(&String::from_utf8_lossy(entry)).as_bytes())?;
+        Ok(entry.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match start().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprint!("{}", log_text(&format!("Error: {e:?}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn start() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_writer(std::io::stderr)
+        .with_writer(|| Log)
         .init();
     let cli = Cli::parse();
     if signed_state_command(&cli)? {
@@ -638,6 +670,12 @@ mod e2e;
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn a_log_entry_holds_no_workflow_command() {
+        let entry = log_text("INFO a ##[error]x\n::error::y\r  ::add-mask::z\n");
+        assert_eq!(entry, "INFO a ## [error]x\n| ::error::y\n|   ::add-mask::z\n");
+    }
 
     #[test]
     fn user_writes_are_off_by_default_and_write_commands_are_guarded() {

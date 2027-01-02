@@ -6,7 +6,7 @@ use crate::bundle::{Bundle, Step};
 use crate::github::GitHub;
 use crate::identity::BOT_LOGIN;
 use crate::model::compat_line;
-use crate::model::{cmp_versions, Finding};
+use crate::model::{cmp_versions, code, plain, Finding};
 use crate::registry;
 use crate::repos::Repo;
 use crate::scan::lockfiles;
@@ -702,7 +702,8 @@ fn groups_for(repo: &str, items: &[&Tracked], max_attempts: u32, narrow: bool) -
                 majors.push((f.key(), needs_person(&f.file, "its format is not upgraded automatically")));
             } else if needs_major(f) {
                 let fixed = f.fixed.as_deref().unwrap_or_default();
-                let note = format!("{MAJOR_NOTE}: `{}` {} is only fixed in {fixed}; not applied automatically.", f.package, f.version);
+                let (package, version, fixed) = (code(&f.package), code(&f.version), code(fixed));
+                let note = format!("{MAJOR_NOTE}: {package} {version} is only fixed in {fixed}; not applied automatically.");
                 majors.push((f.key(), note));
             } else if f.fixed.is_some() {
                 lines.entry(compat_line(&f.ecosystem, &f.version)).or_default().push(t);
@@ -1184,7 +1185,7 @@ async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String],
 }
 
 fn upgrade_label(g: &Group, file: &str) -> String {
-    format!("`{}` to `{}` in `{file}`", g.package, g.target)
+    format!("{} to {} in {}", code(&g.package), code(&g.target), code(file))
 }
 
 const NOT_PUBLISHED: &str = "made, but not published";
@@ -1199,13 +1200,14 @@ fn report_line(repo: &str, upgrade: &str, why: Option<&str>, kept: bool) -> Stri
         // Until the pull request has it.
         None if kept => NOT_PUBLISHED.to_string(),
         None => "not claimed: a later upgrade undid it".to_string(),
-        Some(why) => address.replace_all(why, "(address)").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect(),
+        Some(why) => code(&address.replace_all(why, "(address)").split_whitespace().collect::<Vec<_>>().join(" ")),
     };
     format!("- `{repo}` {upgrade}: {outcome}")
 }
 
 fn commit_message(g: &Group, file: &str) -> String {
-    format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity)
+    let (package, target, file) = (plain(&g.package), plain(&g.target), plain(file));
+    format!("fix(deps): bump {package} to {target} in {file} ({} {})\n\n{APP_TRAILER}", g.ecosystem, g.severity)
 }
 
 const NEEDS_PERSON: &str = "A person is needed";
@@ -1213,8 +1215,7 @@ const NEEDS_PERSON: &str = "A person is needed";
 /// The note of an upgrade that is left to a person. The reason can quote what
 /// the fix job handed over, so it is shown as one short piece of code.
 fn needs_person(file: &str, why: &str) -> String {
-    let why: String = why.chars().map(|c| if c == '`' || c.is_control() { ' ' } else { c }).take(300).collect();
-    format!("{NEEDS_PERSON} for `{file}`: `{why}`")
+    format!("{NEEDS_PERSON} for {}: {}", code(file), code(why))
 }
 
 /// What a step may change: files of the upgraded one, and in them versions only.
@@ -1317,7 +1318,7 @@ async fn publish(
             };
             if let Err(e) = &checked {
                 if e.downcast_ref::<registry::Unreachable>().is_some() {
-                    unanswered.insert(format!("- `{}` {} in `{file}`", g.package, g.target));
+                    unanswered.insert(format!("- {}", upgrade_label(g, file)));
                 }
                 tracing::warn!("{name}: the change for {} in {file} is left to a person: {e:#}", g.package);
                 results.push((id, upgrade_label(g, file), Some(format!("refused: {e:#}"))));
@@ -1349,7 +1350,7 @@ async fn publish(
             results.push((id.clone(), upgrade_label(g, file), failed));
             if !done {
                 let why = bundle.why.get(&id).cloned().unwrap_or_else(|| "see the log of the fix job".into());
-                let note = format!("Automatic upgrade to {} failed in `{file}`: {}", g.target, why.chars().take(400).collect::<String>());
+                let note = format!("Automatic upgrade to {} failed in {}: {}", code(&g.target), code(file), code(&why));
                 for t in state.group_mut(&g.key) {
                     if t.status == Status::Open && &t.finding.file == file && in_line(&t.finding, &g.line) {
                         t.note = Some(note.clone());
@@ -1415,7 +1416,7 @@ async fn publish(
                 (t.status, t.pr) = (Status::Open, None);
                 t.note = Some(needs_person(file, "its upgrade does not finish in time"));
             } else {
-                unfinished.insert(format!("- `{}` {} in `{file}`", g.package, g.target));
+                unfinished.insert(format!("- {}", upgrade_label(g, file)));
             }
         }
     }
@@ -1571,7 +1572,7 @@ fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool, added: &BTr
         "Automated security upgrades from **vuln-sentinel**.\n\n| Package | Ecosystem | Upgrade to | Vulns fixed |\n|---|---|---|---|\n",
     );
     for (pkg, eco, target, n, _) in rows.values() {
-        let _ = writeln!(body, "| `{pkg}` | {eco} | `{target}` | {n} |");
+        let _ = writeln!(body, "| {} | {eco} | {} | {n} |", code(&pkg.replace('|', " ")), code(&target.replace('|', " ")));
     }
     body.push('\n');
     for (_, _, _, _, issue) in rows.values() {
@@ -1583,7 +1584,7 @@ fn pr_text(state: &State, repo: &str, number: u64, auto_merge: bool, added: &BTr
         body.push_str("\n**New in the lock files**, each checked against the official registry:\n\n");
         // The body has a limit; a list this long is not read anyway.
         for release in added.iter().take(300) {
-            let _ = writeln!(body, "- `{release}`");
+            let _ = writeln!(body, "- {}", code(release));
         }
         if added.len() > 300 {
             let _ = writeln!(body, "- and {} more: see the diff", added.len() - 300);
@@ -2365,6 +2366,8 @@ mod tests {
         assert_eq!(git(&remote, &["show", "fix:sub/real"]), "p==1.0.0\n");
         let linked = state.findings.values().find(|t| t.finding.file == "sub/requirements.txt").unwrap();
         assert!(linked.status == Status::Open && linked.note.as_deref().is_some_and(|n| n.contains("symbolic link")), "{linked:?}");
+        let quoted = "Automatic upgrade to `1.0.1` failed in `sub/requirements.txt`: `";
+        assert!(linked.note.as_deref().is_some_and(|n| n.starts_with(quoted) && n.ends_with('`')), "{linked:?}");
     }
 
     #[tokio::test]
@@ -2552,7 +2555,7 @@ mod tests {
         assert_eq!((of("sub/requirements.txt").status, of("sub/requirements.txt").fix_attempts), (Status::FixProposed, 1));
         // The job summary says what became of each.
         let [refused, made] = stats.report.as_slice() else { panic!("{:?}", stats.report) };
-        assert!(refused.starts_with("- `o/r` `p` to `1.0.1` in `requirements.txt`: refused: "), "{refused}");
+        assert!(refused.starts_with("- `o/r` `p` to `1.0.1` in `requirements.txt`: `refused: "), "{refused}");
         assert!(refused.contains("is pinned with file hashes"), "{refused}");
         assert_eq!(made, "- `o/r` `p` to `1.0.1` in `sub/requirements.txt`: made");
     }
@@ -2703,7 +2706,7 @@ mod tests {
         // Nothing is pushed or edited; the open PR says why.
         assert!(requests.len() == 3 && requests[2].starts_with("POST /repos/o/r/issues/5/comments "), "{requests:?}");
         let note = posted(&requests[2]);
-        assert!(note.contains("has not rebuilt this pull request (head h)") && note.contains("- `p` 1.0.1 in `Cargo.lock`"), "{note}");
+        assert!(note.contains("has not rebuilt this pull request (head h)") && note.contains("- `p` to `1.0.1` in `Cargo.lock`"), "{note}");
         assert!(!note.contains("127.0.0.1"), "{note}");
         assert!(state.findings.values().all(|t| t.fix_attempts == 0 && t.status == Status::Open), "{state:?}");
     }
@@ -3192,15 +3195,15 @@ mod tests {
             let replies = vec![json_response(open_pr, ""), json_response("[]", ""), json_response("{}", "")];
             let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&handed), replies).await;
             assert_eq!((stats.errors, requests.len()), (0, 3), "{requests:?}");
-            assert!(posted(&requests[2]).contains("- `b` 1.0.1 in `requirements.txt`"), "{requests:?}");
+            assert!(posted(&requests[2]).contains("- `b` to `1.0.1` in `requirements.txt`"), "{requests:?}");
             assert!(git(&remote, &["branch", "--list", "fix"]).is_empty(), "pushed");
             assert!(state.findings.values().all(|t| t.status == Status::FixProposed && t.fix_attempts == 1), "{state:?}");
             let line = |p: &str| stats.report.iter().find(|l| l.contains(&format!(" `{p}` to "))).cloned().unwrap_or_default();
-            assert!(line("b").ends_with(": not finished before the deadline"), "{:?}", stats.report);
+            assert!(line("b").ends_with(": `not finished before the deadline`"), "{:?}", stats.report);
             // One that was made reached no pull request.
             assert!(
                 line("a").is_empty()
-                    || line("a").ends_with(": not finished before the deadline")
+                    || line("a").ends_with(": `not finished before the deadline`")
                     || line("a").ends_with(": made, but not published"),
                 "{:?}",
                 stats.report
@@ -3252,6 +3255,59 @@ mod tests {
         assert!(line.contains("refused: entry \"x\": from (address) and (address)"), "{line}");
         assert_eq!(report_line("o/r", "`p`", None, true), "- `o/r` `p`: made, but not published");
         assert!(report_line("o/r", "`p`", None, false).contains("a later upgrade undid it"));
+    }
+
+    #[test]
+    fn nothing_handed_over_is_rendered_or_ends_a_line() {
+        use crate::model::{outside_code, HOSTILE};
+        let clean = |text: &str| {
+            let shown = outside_code(text);
+            for bad in ["<", "](", "www.", "@someone", "::error"] {
+                assert!(!shown.contains(bad), "{bad} in {shown}");
+            }
+        };
+        let group = Group {
+            key: "k".into(),
+            line: String::new(),
+            ecosystem: "npm".into(),
+            package: HOSTILE.into(),
+            target: HOSTILE.into(),
+            files: BTreeMap::new(),
+            vulns: 1,
+            severity: "HIGH",
+        };
+        let upgrade = upgrade_label(&group, HOSTILE);
+        let line = report_line("o/r", &upgrade, Some(HOSTILE), false);
+        let note = needs_person(HOSTILE, HOSTILE);
+        for text in [&line, &note] {
+            assert!(!text.contains(['\n', '\r']), "{text}");
+            clean(text);
+        }
+        let long = "y".repeat(10_000);
+        assert!(report_line("o/r", "`p`", Some(&long), false).len() < 400);
+        assert!(needs_person(&long, &long).len() < 700);
+        assert_eq!(code(" \n "), "`?`");
+        let message = commit_message(&group, HOSTILE);
+        assert_eq!(message.lines().count(), 3, "{message}");
+
+        let mut t = tracked("o/r", Status::FixProposed, 0);
+        t.finding.package = HOSTILE.into();
+        t.finding.fixed = Some(HOSTILE.into());
+        t.pr = Some(PrRef { number: 1, url: String::new(), auto_merge: false, review_asked: None });
+        let mut major = tracked("o/r", Status::Open, 0);
+        (major.finding.package, major.finding.version, major.finding.vuln_id) = (HOSTILE.into(), HOSTILE.into(), "Y".into());
+        major.finding.fixed = Some(format!("2.0.0 {HOSTILE}"));
+        let (_, _, majors) = groups_for("o/r", &[&major], 3, false);
+        major.note = majors.into_iter().next().map(|(_, note)| note);
+        let mut state = State::default();
+        state.findings.insert("a".into(), t);
+        state.findings.insert("b".into(), major);
+        let (_, body) = pr_text(&state, "o/r", 1, false, &BTreeSet::from([HOSTILE.to_string()]));
+        assert!(body.contains("**Not fixed here (major upgrades):**"), "{body}");
+        clean(&body);
+        // A pipe would add a column.
+        let row = body.lines().find(|l| l.ends_with("| 1 |")).unwrap();
+        assert_eq!(row.matches('|').count(), 5, "{row}");
     }
 
     #[test]

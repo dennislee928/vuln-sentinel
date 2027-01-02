@@ -219,6 +219,39 @@ pub fn compat_line(ecosystem: &str, version: &str) -> String {
     }
 }
 
+/// Text from a repository, a lock file or the fix job, made fit to quote: one
+/// line, no backtick, and short.
+pub fn plain(text: &str) -> String {
+    let s: String = text.chars().map(|c| if c == '`' || c.is_control() { ' ' } else { c }).take(300).collect();
+    if s.trim().is_empty() {
+        "?".into()
+    } else {
+        s
+    }
+}
+
+/// [`plain`] as a piece of code, in which Markdown renders no HTML, link, image
+/// or mention.
+pub fn code(text: &str) -> String {
+    format!("`{}`", plain(text))
+}
+
+/// Text that tries every way out of a code span and a line.
+#[cfg(test)]
+pub(crate) const HOSTILE: &str = "<img src=x> `a` [l](http://e) ![i](http://10.0.0.1/x) www.internal.example\n::error::y\r| @someone";
+
+/// What Markdown renders as Markdown: everything outside the code spans.
+#[cfg(test)]
+pub(crate) fn outside_code(markdown: &str) -> String {
+    let mut out = String::new();
+    for line in markdown.lines() {
+        assert_eq!(line.matches('`').count() % 2, 0, "unbalanced: {line}");
+        out.extend(line.split('`').step_by(2));
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

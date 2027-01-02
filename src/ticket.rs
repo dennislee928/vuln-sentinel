@@ -1,7 +1,7 @@
 //! Issue management: one issue per (repo, ecosystem, package) in the affected
 //! repository, plus one rolling tracker issue in the ops repository.
 use crate::github::GitHub;
-use crate::model::cmp_versions;
+use crate::model::{cmp_versions, code};
 use crate::state::{distinct_vulns, IssueRef, State, Status, Tracked};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -34,8 +34,14 @@ pub struct TicketStats {
     pub deferred: usize,
 }
 
+/// The group is hidden in an HTML comment, which a package name must not end.
 fn marker(group: &str) -> String {
+    let group = group.replace('&', "&amp;").replace('>', "&gt;").replace('\n', "&#10;").replace('\r', "&#13;");
     format!("<!-- vuln-sentinel:{group} -->")
+}
+
+fn unmarked(group: &str) -> String {
+    group.replace("&gt;", ">").replace("&#10;", "\n").replace("&#13;", "\r").replace("&amp;", "&")
 }
 
 fn hash(s: &str) -> u64 {
@@ -73,10 +79,10 @@ fn issue_title(items: &[&Tracked]) -> String {
     let f = &items[0].finding;
     let open = distinct_vulns(items.iter().copied().filter(|t| t.status != Status::Resolved));
     format!(
-        "[vuln-sentinel] {} {} `{}`: {open} known vulnerabilit{}",
+        "[vuln-sentinel] {} {} {}: {open} known vulnerabilit{}",
         top_severity(items),
         f.ecosystem,
-        f.package,
+        code(&f.package),
         if open == 1 { "y" } else { "ies" }
     )
 }
@@ -85,10 +91,10 @@ fn issue_body(group: &str, items: &[&Tracked], cfg: &TicketCfg) -> String {
     let f = &items[0].finding;
     let mut b = String::new();
     let _ = writeln!(b, "{}\n", marker(group));
-    let _ = writeln!(b, "**Package:** `{}` ({})  ", f.package, f.ecosystem);
+    let _ = writeln!(b, "**Package:** {} ({})  ", code(&f.package), f.ecosystem);
     match target_version(items) {
         Some(v) => {
-            let _ = writeln!(b, "**Upgrade to:** `{v}` or later  ");
+            let _ = writeln!(b, "**Upgrade to:** {} or later  ", code(&v));
         }
         None => {
             let _ = writeln!(b, "**Upgrade to:** no fixed release published yet — consider replacing or mitigating  ");
@@ -97,7 +103,7 @@ fn issue_body(group: &str, items: &[&Tracked], cfg: &TicketCfg) -> String {
     let mut files: Vec<&str> = items.iter().map(|t| t.finding.file.as_str()).collect();
     files.sort();
     files.dedup();
-    let _ = writeln!(b, "**Found in:** {}\n", files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "));
+    let _ = writeln!(b, "**Found in:** {}\n", files.iter().map(|f| code(f)).collect::<Vec<_>>().join(", "));
     let _ = writeln!(b, "| | Vulnerability | Severity | Installed | Fixed in | Summary |\n|---|---|---|---|---|---|");
     let mut rows: Vec<&&Tracked> = items.iter().collect();
     rows.sort_by_key(|t| (t.status == Status::Resolved, std::cmp::Reverse(severity_rank(t.finding.severity.as_deref()))));
@@ -111,8 +117,8 @@ fn issue_body(group: &str, items: &[&Tracked], cfg: &TicketCfg) -> String {
             x.vuln_id,
             if x.new_today { " ⭐ new" } else { "" },
             x.severity.as_deref().unwrap_or("?"),
-            x.version,
-            x.fixed.as_deref().unwrap_or("—"),
+            code(&x.version.replace('|', " ")),
+            x.fixed.as_deref().map_or("—".into(), |v| code(&v.replace('|', " "))),
             x.summary.replace('|', "\\|").chars().take(120).collect::<String>()
         );
     }
@@ -176,7 +182,7 @@ async fn existing_issues(gh: &GitHub, repo: &str) -> Result<HashMap<String, Vec<
         let body = i["body"].as_str().unwrap_or_default();
         if let Some(rest) = body.split("<!-- vuln-sentinel:").nth(1) {
             if let Some(g) = rest.split(" -->").next() {
-                m.entry(g.to_string()).or_default().push(i.clone());
+                m.entry(unmarked(g)).or_default().push(i.clone());
             }
         }
     }
@@ -452,10 +458,10 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
         let link = v.iter().find_map(|t| t.issue.as_ref()).map(|i| format!(" — {}", i.url)).unwrap_or_default();
         let pr = v.iter().find_map(|t| t.pr.as_ref()).map(|p| format!(" · PR {}", p.url)).unwrap_or_default();
         let line = format!(
-            "- `{}` {} `{}` ({} vulns, {}){link}{pr}\n",
+            "- `{}` {} {} ({} vulns, {}){link}{pr}\n",
             f.repo,
             f.ecosystem,
-            f.package,
+            code(&f.package),
             distinct_vulns(v.iter().copied()),
             top_severity(v)
         );
@@ -476,7 +482,8 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
         let f = &v[0].finding;
         let ids: BTreeSet<&str> = v.iter().map(|t| t.finding.vuln_id.as_str()).collect();
         let link = v.iter().find_map(|t| t.issue.as_ref()).map(|i| format!(" — {}", i.url)).unwrap_or_default();
-        let line = format!("- `{}` {} `{}`: {}{link}\n", f.repo, f.ecosystem, f.package, ids.into_iter().collect::<Vec<_>>().join(", "));
+        let line =
+            format!("- `{}` {} {}: {}{link}\n", f.repo, f.ecosystem, code(&f.package), ids.into_iter().collect::<Vec<_>>().join(", "));
         if body.len() + line.len() > 64_000 {
             body.push_str("- … (truncated; see the daily report)\n");
             break;
@@ -560,6 +567,47 @@ mod tests {
             note: None,
             accepted: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_repositorys_text_is_quoted_in_issues() {
+        use crate::github::tests::{json_response, mock};
+        use crate::model::{outside_code, HOSTILE};
+        let clean = |text: &str| {
+            let shown = outside_code(text);
+            for bad in ["<img", "](http://e", "www.", "@someone", "::error"] {
+                assert!(!shown.contains(bad), "{bad} in {shown}");
+            }
+        };
+        let package = format!("{HOSTILE} --> &gt;");
+        let mut item = t("GHSA-1", "HIGH", Some("6.0.0"), Status::Open);
+        (item.finding.package, item.finding.version, item.finding.file) = (package.clone(), HOSTILE.into(), HOSTILE.into());
+        item.finding.fixed = Some(format!("6.0.0 {HOSTILE}"));
+        clean(&issue_title(&[&item]));
+        let group = item.group();
+        let body = issue_body(&group, &[&item], &plain_cfg(None));
+        let (hidden, shown) = body.split_once('\n').unwrap();
+        assert!(hidden.ends_with(" -->") && hidden.matches('>').count() == 1, "{hidden}");
+        clean(shown);
+        let row = body.lines().find(|l| l.starts_with("| ⚠️")).unwrap();
+        assert!(row.contains("| `<img src=x>  a  [l](http://e)"), "{row}");
+        assert_eq!(row.matches('|').count() - row.matches("\\|").count(), 7, "{row}");
+
+        // The group is still found by its marker.
+        let there = json_response(&json!([{"number": 7, "body": body}]).to_string(), "");
+        let (gh, finish) = mock(vec![there]);
+        assert!(existing_issues(&gh, "me/a").await.unwrap().contains_key(&group));
+        finish();
+
+        let mut accepted = item.clone();
+        (accepted.accepted, accepted.finding.vuln_id) = (true, "GHSA-2".into());
+        let mut state = State::default();
+        state.findings.insert("a".into(), item);
+        state.findings.insert("b".into(), accepted);
+        let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response(r#"{"number":1}"#, "")]);
+        sync_tracker(&gh, &mut state, &plain_cfg(Some("o/ops"))).await.unwrap();
+        let sent: Value = serde_json::from_str(finish()[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+        clean(sent["body"].as_str().unwrap());
     }
 
     #[tokio::test]
