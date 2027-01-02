@@ -1,2 +1,3 @@
 # Stage 0: isolated validation repository (G7 merge gate + G8 remediation loop)
-dennislee928/vuln-sentinel-e2e-lab
+# Not a daily target. remediation-e2e.yml and merge-gate-e2e.yml still run on it.
+dennislee928/vuln-sentinel-e2e-lab scan-only

@@ -3,7 +3,7 @@
 # Run rollout-stage.yml once per owner (input `owner`); an App token covers a single account.
 # Required checks are limited to jobs that run on every pull request (no path filters, no deploy/publish jobs).
 Jest-Test-Team/HOMELAB
-Jest-Test-Team/Dastacenter_Builder_Simulator
+Jest-Test-Team/Dastacenter_Builder_Simulator scan-only
 Jest-Test-Team/Snow-talk
-Jest-Test-Team/ide-extension
-BabyGrootCICD/modern_hospital_information_system
+Jest-Test-Team/ide-extension scan-only
+BabyGrootCICD/modern_hospital_information_system scan-only

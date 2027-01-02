@@ -1,6 +1,6 @@
 # Staged rollout
 
-Each `stageN.txt` lists `owner/name` targets, one per line. `merge-gate-e2e.yml` refuses any repo not listed here.
+Each `stageN.txt` lists `owner/name` targets, one per line. `fix-bot.yml` fixes the lines not ending in `scan-only`; since 2027-01-02 those are four: QASM, firmware-research-demo, HOMELAB and Snow-talk. `merge-gate-e2e.yml` refuses any repo not listed here.
 
 | Stage | Targets | Gate to advance |
 |---|---|---|

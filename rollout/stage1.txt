@@ -1,8 +1,10 @@
 # Stage 1: five low-risk repositories named by the owner
 # pokemon: npm lockfile at Pokemon/package-lock.json. Only CI is a Cloudflare Pages deploy;
-# Lines ending in 'scan-only' are scanned but never fixed (no ruleset / no test CI yet).
+# Owner decision, 2027-01-02: the daily Fix Bot starts with exactly four repositories (QASM,
+# firmware-research-demo, HOMELAB, Snow-talk). 'scan-only' keeps every other line out of it: the
+# daily run does not touch such a repository at all, and opens no issue there either.
 dennislee928/pokemon scan-only
-dennislee928/Feeder-of-the-Future-Prize
-dennislee928/UAD_LANG
+dennislee928/Feeder-of-the-Future-Prize scan-only
+dennislee928/UAD_LANG scan-only
 dennislee928/firmware-research-demo
 dennislee928/QASM
