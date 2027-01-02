@@ -1,4 +1,5 @@
 """Tests for the rollout gate: scripts/check-rollout.py and the rollout-stage preflight."""
+import itertools
 import json
 import os
 import re
@@ -67,6 +68,53 @@ class CheckRollout(unittest.TestCase):
             with self.subTest(error=error):
                 result = self.run_check("dennislee928/QASM", 25, **kwargs)
                 self.assertIn(error, result.stderr)
+
+
+def step_script(workflow, name):
+    """The shell script of the step with `id: name`."""
+    text = (ROOT / ".github/workflows" / workflow).read_text()
+    step = next(s for s in re.split(r"\n(?=      - )", text) if re.search(rf"\bid: {name}\n", s))
+    lines = step.split("run: |\n", 1)[1].splitlines()
+    body = [l for l in itertools.takewhile(lambda l: not l.strip() or l.startswith("          "), lines)]
+    return textwrap.dedent("\n".join(body))
+
+
+class DailyTargets(unittest.TestCase):
+    """The owner's four repositories, and nothing else, can get a daily fix PR."""
+
+    FOUR = ["Jest-Test-Team/HOMELAB", "Jest-Test-Team/Snow-talk",
+            "dennislee928/QASM", "dennislee928/firmware-research-demo"]
+
+    def listed(self):
+        lines = [l.split() for f in sorted((ROOT / "rollout").glob("stage*.txt"))
+                 for l in f.read_text().splitlines() if l.strip() and not l.startswith("#")]
+        return {l[0]: l[1:] for l in lines}
+
+    def run_step(self, workflow, name, env):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Every repository is public to this fake `gh`.
+            executable(Path(tmp) / "bin/gh", "#!/usr/bin/env bash\necho public\n")
+            out = Path(tmp) / "out"
+            out.touch()
+            env = {**os.environ, "PATH": f"{tmp}/bin:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out), **env}
+            result = subprocess.run(["bash", "-c", step_script(workflow, name)], cwd=ROOT, env=env,
+                                    capture_output=True, text=True)
+            return result.returncode, out.read_text()
+
+    def test_the_daily_run_selects_the_four(self):
+        code, out = self.run_step("fix-bot.yml", "list", {"ONE": ""})
+        self.assertEqual((code, json.loads(out.split("list=", 1)[1])), (0, self.FOUR))
+
+    def test_a_scan_only_repository_cannot_be_fixed_by_hand_either(self):
+        for repo in self.listed():
+            code, _ = self.run_step("fix-target.yml", "target", {"TARGET": repo})
+            self.assertEqual(code == 0, repo in self.FOUR, repo)
+
+    def test_probe_pull_requests_stay_off_scan_only_repositories_but_the_lab(self):
+        lab = "dennislee928/vuln-sentinel-e2e-lab"
+        for repo in self.listed():
+            code, _ = self.run_step("merge-gate-e2e.yml", "target", {"REPO": repo})
+            self.assertEqual(code == 0, repo in self.FOUR or repo == lab, repo)
 
 
 class RolloutPreflight(unittest.TestCase):
