@@ -792,10 +792,8 @@ mod tests {
         state.findings.insert("open".into(), finding("open", Status::Open));
         state.findings.insert("followed".into(), followed);
         state.findings.insert("resolved".into(), finding("resolved", Status::Resolved));
-        let listed = ["open", "followed", "resolved"].map(|p| {
-            let number = p.len() as u64;
-            (format!("me/a|npm|{p}"), vec![left_over(number, p, "open", crate::identity::BOT_LOGIN)])
-        });
+        let listed = [(4, "open"), (6, "followed"), (8, "resolved")]
+            .map(|(number, p)| (format!("me/a|npm|{p}"), vec![left_over(number, p, "open", crate::identity::BOT_LOGIN)]));
         let cache = HashMap::from([("me/a".to_string(), HashMap::from(listed))]);
         let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response("{}", "")]);
         let mut stats = TicketStats::default();

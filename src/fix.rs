@@ -3349,9 +3349,10 @@ mod tests {
     /// no state. Returns what was written.
     async fn tidied(case: Tidy) -> Vec<String> {
         use crate::github::tests::mock_with;
-        let lock = |v: &str| {
+        let lock = |versions: &str| {
             let source = "registry+https://github.com/rust-lang/crates.io-index";
-            format!("[[package]]\nname = \"serde_json\"\nversion = \"{v}\"\nsource = \"{source}\"\n")
+            let package = |v| format!("[[package]]\nname = \"serde_json\"\nversion = \"{v}\"\nsource = \"{source}\"\n");
+            versions.split(',').map(package).collect::<String>()
         };
         let text = |t: String| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{t}", t.len());
         let pr = json!([{"number": 16, "node_id": "PR_16", "auto_merge": {}, "user": {"login": case.author},
@@ -3424,6 +3425,8 @@ mod tests {
             // Not merged, or merged at less than what the pull request brings.
             Tidy { main: "1.0.154", ..MERGED_BY_HAND },
             Tidy { main: "1.0.155", ..MERGED_BY_HAND },
+            // The old version is still there beside the new one.
+            Tidy { main: "1.0.154,1.0.157", ..MERGED_BY_HAND },
             // It changes no dependency that can be read.
             Tidy { file: "package.json", ..MERGED_BY_HAND },
             Tidy { before: "1.0.157", ..MERGED_BY_HAND },
