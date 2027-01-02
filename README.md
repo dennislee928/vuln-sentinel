@@ -131,7 +131,7 @@ Known limit: "requires it" means that some release being checked asks for that n
 
 A refused upgrade takes no place in `max-fix-groups`. None of these rules apply to `fix` or `run`.
 
-`fix-build` stops running fixers after 20 minutes for one repository and hands over what finished, so give its job more than that (the example uses 30). The upgrades it did not get to use no attempt. One that ran for half of that time or more and still did not finish counts as failed.
+`fix-build` stops running fixers after 20 minutes for one repository and hands over what finished, so give its job more than that (the example uses 30). The upgrades it did not get to use no attempt. One that ran for half of that time or more and still did not finish counts as failed. An open fix PR that proposes an unfinished upgrade is neither rebuilt nor closed, and gets a comment saying so; an upgrade that keeps not finishing leaves the PR at `max-fix-attempts`.
 
 ### In the target repository
 

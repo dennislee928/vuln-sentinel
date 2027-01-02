@@ -353,7 +353,7 @@ fn cargo_lock(before: &str, after: &str) -> Result<()> {
             let sourced = parts.len() < 3 || (parts.len() == 3 && old.iter().any(|o| parts[2] == format!("({})", text(o, "source"))));
             ensure!(
                 sourced && present.contains(&(parts[0], parts.get(1).copied().unwrap_or(""))),
-                "{}: dependency {dep} names no package of the file",
+                "{}: a dependency names no package of the file",
                 context()
             );
         }
@@ -815,5 +815,9 @@ mod tests {
         let why = cargo_lock(&lock("1.0.0", CRATES_IO[0]), &lock("1.0.1", "registry+https://cargo.secret.example/index"));
         let why = format!("{:#}", why.expect_err("accepted"));
         assert!(!why.contains("secret"), "{why}");
+        // A dependency written with its source, which the file did not have.
+        let after = lock("1.0.1", CRATES_IO[0]) + "dependencies = [\"q 1.0.0 (registry+https://cargo.secret.example/index)\"]\n";
+        let why = format!("{:#}", cargo_lock(&lock("1.0.0", CRATES_IO[0]), &after).expect_err("accepted"));
+        assert!(why.contains("names no package") && !why.contains("secret"), "{why}");
     }
 }

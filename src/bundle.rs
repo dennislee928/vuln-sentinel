@@ -27,6 +27,9 @@ pub struct Bundle {
     /// Why upgrades failed, by (group, line, file). It is output of repository
     /// tools, so it is never written to disk for the push job to publish.
     pub why: BTreeMap<(String, String, String), String>,
+    /// Upgrades, by (group, line, file), that the fix job stopped before it was
+    /// done with them.
+    pub unfinished: Vec<(String, String, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +37,8 @@ struct Index {
     repo: String,
     base_sha: String,
     steps: Vec<IndexStep>,
+    #[serde(default)]
+    unfinished: Vec<(String, String, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,7 +91,7 @@ impl Bundle {
             }
             steps.push(IndexStep { key: s.key.clone(), line: s.line.clone(), file: s.file.clone(), files });
         }
-        let index = Index { repo: repo.to_string(), base_sha: self.base_sha.clone(), steps };
+        let index = Index { repo: repo.to_string(), base_sha: self.base_sha.clone(), steps, unfinished: self.unfinished.clone() };
         std::fs::write(dir.join("bundle.json"), serde_json::to_vec(&index)?)?;
         Ok(())
     }
@@ -121,7 +126,7 @@ impl Bundle {
             }
             steps.push(Step { key: s.key, line: s.line, file: s.file, files });
         }
-        Ok(Bundle { base_sha: index.base_sha, steps, why: BTreeMap::new() })
+        Ok(Bundle { base_sha: index.base_sha, steps, why: BTreeMap::new(), unfinished: index.unfinished })
     }
 }
 
@@ -132,7 +137,7 @@ mod tests {
     fn bundle(bytes: usize) -> Bundle {
         let files = vec![("requirements.txt".to_string(), Some(vec![b'a'; bytes])), ("go.sum".to_string(), None)];
         let step = Step { key: "k".into(), line: "1".into(), file: "requirements.txt".into(), files };
-        Bundle { base_sha: "abc".into(), steps: vec![step], why: BTreeMap::new() }
+        Bundle { base_sha: "abc".into(), steps: vec![step], why: BTreeMap::new(), unfinished: Vec::new() }
     }
 
     #[test]
