@@ -81,6 +81,7 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
                         tracing::warn!("scan: {}: {p} {why}", repo.full_name);
                         out.partial = true;
                     }
+                    out.partial |= lockfiles::direct_references(&p, &content);
                     includes.push((p.clone(), lockfiles::includes(&p, &content)));
                     out.deps.extend(deps);
                     out.read.push(p);

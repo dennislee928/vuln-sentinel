@@ -811,7 +811,7 @@ mod cli_tests {
         use crate::github::tests::{json_response, mock_with};
         // (files, findings still unresolved, whether the scan is clean)
         type Case = (&'static [(&'static str, &'static str)], usize, bool);
-        let cases: [Case; 9] = [
+        let cases: [Case; 12] = [
             (&[("requirements.txt", "-r base.txt\n")], 1, false),
             (&[("requirements.txt", "--constraint=pins.txt\n")], 1, false),
             (&[("requirements.txt", "-chttps://example.com/c.txt\n")], 1, false),
@@ -823,6 +823,9 @@ mod cli_tests {
             (&[("sub/requirements.txt", "-r ../requirements.txt\n"), ("requirements.txt", "")], 0, true),
             // A line left out may be the package; what the file does name is read.
             (&[("requirements.txt", "vendor/p-1.0.tar.gz\n")], 0, false),
+            (&[("requirements.txt", "./vendor/p-1.0.tar.gz\n")], 0, false),
+            (&[("requirements.txt", "p @ https://example.com/p-1.0.tar.gz\n")], 0, false),
+            (&[("requirements.txt", "-e git+https://example.com/p.git#egg=p\n")], 0, false),
             (&[("requirements.txt", "-e .\n--index-url https://example.com/simple\n")], 0, true),
         ];
         for (files, unresolved, clean) in cases {

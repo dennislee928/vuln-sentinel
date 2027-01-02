@@ -121,6 +121,18 @@ fn unpinned(line: &str) -> Option<&'static str> {
     (drive || relative).then_some("local path")
 }
 
+/// Whether a requirements file takes a package from a path or a URL: which
+/// package and version that is, is not known. `-e .` is the project itself.
+pub fn direct_references(path: &str, content: &str) -> bool {
+    kind(path) == Some("requirements")
+        && logical_lines(content.trim_start_matches('\u{feff}')).any(|(_, line)| {
+            let editable = ["--editable", "-e"].iter().find_map(|option| line.strip_prefix(option));
+            let target = editable.map(|rest| rest.trim_start_matches([' ', '\t', '=']));
+            let target = target.unwrap_or(if line.starts_with('-') { "" } else { line });
+            ["./", "../", "/", "${"].iter().any(|start| target.starts_with(start)) || target.contains("://")
+        })
+}
+
 /// The files a requirements file includes (`-r`) or is constrained by (`-c`):
 /// the line, and the path in the repository when the line names one.
 pub fn includes(path: &str, content: &str) -> Vec<(usize, Option<String>)> {
