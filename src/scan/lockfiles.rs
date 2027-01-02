@@ -121,6 +121,41 @@ fn unpinned(line: &str) -> Option<&'static str> {
     (drive || relative).then_some("local path")
 }
 
+/// The files a requirements file includes (`-r`) or is constrained by (`-c`):
+/// the line, and the path in the repository when the line names one.
+pub fn includes(path: &str, content: &str) -> Vec<(usize, Option<String>)> {
+    if kind(path) != Some("requirements") {
+        return vec![];
+    }
+    logical_lines(content.trim_start_matches('\u{feff}'))
+        .filter_map(|(n, line)| {
+            let rest = ["--requirement", "--constraint", "-r", "-c"].iter().find_map(|option| line.strip_prefix(option))?;
+            let target = rest.trim_start_matches([' ', '\t', '=']).split_whitespace().next();
+            Some((n, target.and_then(|target| beside(path, target))))
+        })
+        .collect()
+}
+
+/// `target` as a path from the repository root, read from the directory of
+/// `file`. None for a URL, a variable or anything outside the repository.
+fn beside(file: &str, target: &str) -> Option<String> {
+    if target.starts_with(['/', '#']) || target.contains([':', '$', '\\']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// The lines of a dependency file that are left out, and why.
 pub fn skipped(path: &str, content: &str) -> Vec<String> {
     if kind(path) != Some("requirements") {
