@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,9 +87,9 @@ class DailyTargets(unittest.TestCase):
             "dennislee928/QASM", "dennislee928/firmware-research-demo"]
 
     def listed(self):
-        lines = [l.split() for f in sorted((ROOT / "rollout").glob("stage*.txt"))
-                 for l in f.read_text().splitlines() if l.strip() and not l.startswith("#")]
-        return {l[0]: l[1:] for l in lines}
+        out = subprocess.run(["python3", "-I", "scripts/rollout-targets.py"], cwd=ROOT, check=True,
+                             capture_output=True, text=True).stdout
+        return [line.split()[0] for line in out.splitlines()]
 
     def run_step(self, workflow, name, env):
         with tempfile.TemporaryDirectory() as tmp:
@@ -110,20 +111,58 @@ class DailyTargets(unittest.TestCase):
             code, _ = self.run_step("fix-target.yml", "target", {"TARGET": repo})
             self.assertEqual(code == 0, repo in self.FOUR, repo)
 
-    def test_a_target_can_name_the_highest_go_version(self):
-        script = step_script("fix-target.yml", "target")
-        for extra, expected in [("", ""), ("go=1.26", "1.26"), ("go=1.26.3 # ci", "1.26.3"), ("# go=1.26", ""),
-                                ("go=stable", None), ("go=1.26;x", None)]:
-            with tempfile.TemporaryDirectory() as tmp:
-                (Path(tmp) / "rollout").mkdir()
-                (Path(tmp) / "rollout/stage1.txt").write_text(f"dennislee928/QASM {extra}\n")
-                out = Path(tmp) / "out"
-                out.touch()
-                env = {**os.environ, "TARGET": "dennislee928/QASM", "GITHUB_OUTPUT": str(out)}
-                result = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, expected is not None, extra)
-                if expected is not None:
-                    self.assertIn(f"max-go={expected}\n", out.read_text(), extra)
+    def run_rollout(self, lines, workflow, step, env):
+        """Run a workflow step on a rollout of its own: (succeeded, outputs)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "rollout").mkdir()
+            (Path(tmp) / "scripts").mkdir()
+            shutil.copy(ROOT / "scripts/rollout-targets.py", Path(tmp) / "scripts")
+            (Path(tmp) / "rollout/stage0.txt").write_text("dennislee928/lab scan-only\n")
+            (Path(tmp) / "rollout/stage1.txt").write_text(lines)
+            executable(Path(tmp) / "bin/gh", "#!/usr/bin/env bash\necho public\n")
+            out = Path(tmp) / "out"
+            out.touch()
+            env = {**os.environ, "PATH": f"{tmp}/bin:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out), **env}
+            result = subprocess.run(["bash", "-c", step_script(workflow, step)], cwd=tmp, env=env,
+                                    capture_output=True, text=True)
+            return result.returncode == 0, out.read_text()
+
+    def test_every_reader_of_the_rollout_reads_every_field(self):
+        qasm = "dennislee928/QASM"
+        # (what follows the name, None = refused; may be fixed; the go version)
+        for extra, fixed, go in [("", True, ""), ("go=1.26", True, "1.26"), ("go=1.26.3 # ci", True, "1.26.3"),
+                                 ("# go=1.26 scan-only", True, ""), ("scan-only", False, ""),
+                                 ("go=1.26 scan-only", False, ""), ("scan-only go=1.26", False, ""),
+                                 ("go=stable", None, ""), ("go=1.26;x", None, ""), ("scan_only", None, ""),
+                                 ("go=1.26 go=1.27", None, "")]:
+            lines = f"{qasm} {extra}\ndennislee928/other\n"
+            ok, out = self.run_rollout(lines, "fix-target.yml", "target", {"TARGET": qasm})
+            self.assertEqual(ok, bool(fixed), extra)
+            if fixed:
+                self.assertIn(f"max-go={go}\n", out, extra)
+            ok, out = self.run_rollout(lines, "fix-bot.yml", "list", {"ONE": ""})
+            self.assertEqual(ok, fixed is not None, extra)
+            if ok:
+                self.assertEqual(qasm in json.loads(out.split("list=", 1)[1]), fixed, extra)
+            ok, _ = self.run_rollout(lines, "merge-gate-e2e.yml", "target", {"REPO": qasm})
+            self.assertEqual(ok, bool(fixed), extra)
+            stage = {"STAGE": "1", "OWNER": "dennislee928"}
+            ok, out = self.run_rollout(lines, "rollout-stage.yml", "targets", stage)
+            self.assertEqual(ok, fixed is not None, extra)
+            if ok:
+                fix = out.split("fix=", 1)[1].splitlines()[0].split(",")
+                self.assertEqual(qasm in fix, fixed, extra)
+        ok, _ = self.run_rollout("", "merge-gate-e2e.yml", "target", {"REPO": "dennislee928/lab"})
+        self.assertTrue(ok, "the lab takes probes")
+
+    def test_a_repository_listed_twice_is_scan_only_if_either_line_says_so(self):
+        lines = "o/r go=1.26\no/r scan-only\n"
+        ok, _ = self.run_rollout(lines, "merge-gate-e2e.yml", "target", {"REPO": "o/r"})
+        self.assertFalse(ok)
+        ok, _ = self.run_rollout("o/r scan-only\no/r\n", "merge-gate-e2e.yml", "target", {"REPO": "o/r"})
+        self.assertFalse(ok, "in either order")
+        ok, _ = self.run_rollout("o/r go=1.26\no/r go=1.25\n", "merge-gate-e2e.yml", "target", {"REPO": "dennislee928/lab"})
+        self.assertFalse(ok, "two versions for one repository")
 
     def test_a_name_that_looks_like_an_option_is_only_a_name(self):
         script = step_script("merge-gate-e2e.yml", "target")
