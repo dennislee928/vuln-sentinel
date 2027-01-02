@@ -486,6 +486,7 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
     if !stuck.is_empty() {
         body.push_str("\n**Could not be closed** (no longer detected, but the repository is archived or has no issues):\n\n");
     }
+    let nothing_stuck = stuck.is_empty();
     for url in stuck.iter().take(50) {
         let _ = writeln!(body, "- {url}");
     }
@@ -513,7 +514,7 @@ pub async fn sync_tracker(gh: &GitHub, state: &mut State, cfg: &TicketCfg) -> Re
                 return Ok(());
             }
         }
-        None if open == 0 && accepted.is_empty() => return Ok(()),
+        None if open == 0 && accepted.is_empty() && nothing_stuck => return Ok(()),
         None => {
             let _ = gh.post_idempotent(&format!("/repos/{repo}/labels"), &json!({"name": LABEL, "color": "b60205"})).await;
             let v = gh.post(&format!("/repos/{repo}/issues"), &json!({"title": title, "body": body, "labels": [LABEL]})).await?;
@@ -894,10 +895,27 @@ mod tests {
         sync(&gh, &mut state, &HashSet::new(), &cfg).await.unwrap();
         let issue = |s: &State| s.findings.values().next().unwrap().issue.clone().unwrap();
         assert!(issue(&state).open && issue(&state).unclosable, "{:?}", issue(&state));
+        // Archiving the day keeps the issue to close.
+        crate::archive::archive_day(
+            &mut state,
+            "2026-10-01",
+            tempfile::tempdir().unwrap().path(),
+            tempfile::tempdir().unwrap().path(),
+            Utc::now(),
+        )
+        .unwrap();
         state.tracker_issue = Some(1);
         sync_tracker(&gh, &mut state, &cfg).await.unwrap();
         let requests = finish();
         assert!(requests[1].contains("Could not be closed") && requests[1].contains("https://example.org/7"), "{requests:?}");
+
+        let none = || json_response("[]", "");
+        let (gh, finish) = mock(vec![none(), json_response("{}", ""), json_response(r#"{"number":2}"#, "")]);
+        let mut fresh = state.clone();
+        fresh.tracker_issue = None;
+        sync_tracker(&gh, &mut fresh, &cfg).await.unwrap();
+        assert_eq!(fresh.tracker_issue, Some(2));
+        finish();
 
         // Unarchived: it is closed after all.
         let (gh, finish) = mock(vec![json_response("{}", ""), json_response("[]", ""), json_response("{}", "")]);

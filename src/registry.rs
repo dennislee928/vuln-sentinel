@@ -4,7 +4,6 @@
 //! version, and the upgraded package must require it, directly or through other
 //! added releases.
 use crate::github::GitHub;
-use crate::model::cmp_versions;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -53,7 +52,12 @@ pub async fn check_added(gh: &GitHub, path: &str, before: &str, after: &str, pac
     };
     let read = if cargo { cargo_releases } else { npm_releases };
     let (old, new) = (read(before)?, read(after)?);
-    let added: BTreeSet<&(String, String)> = new.keys().filter(|k| !old.contains_key(*k)).collect();
+    // A release is the base file's own only from the same place with the same
+    // content: a name and version can be in the file from two registries.
+    let known = |key: &(String, String), l: &Locked| {
+        old.get(key).is_some_and(|copies| copies.iter().any(|c| c.source == l.source && c.integrity == l.integrity))
+    };
+    let added: BTreeSet<&(String, String)> = new.iter().filter(|(k, copies)| copies.iter().any(|l| !known(k, l))).map(|(k, _)| k).collect();
     if added.is_empty() {
         return Ok(Vec::new());
     }
@@ -62,7 +66,7 @@ pub async fn check_added(gh: &GitHub, path: &str, before: &str, after: &str, pac
         let (name, version) = (key.0.as_str(), key.1.as_str());
         // An install script the base already ran for this name is not new.
         let ran = old.iter().any(|((n, _), copies)| n == name && copies.iter().any(|c| c.install_script));
-        for locked in &new[*key] {
+        for locked in new[*key].iter().filter(|l| !known(key, l)) {
             let asks =
                 if cargo { crate_release(gh, name, version, locked).await? } else { npm_release(gh, name, version, locked, ran).await? };
             wanted.insert((*key).clone(), asks);
@@ -71,7 +75,7 @@ pub async fn check_added(gh: &GitHub, path: &str, before: &str, after: &str, pac
     // From the upgraded package, through what the registry says each one asks for.
     let mut reached = BTreeSet::new();
     let mut queue = Vec::new();
-    for key in new.keys().filter(|(n, v)| n == package && cmp_versions(v, target) != Ordering::Less) {
+    for key in new.keys().filter(|(n, v)| n == package && order(v, target) != Ordering::Less) {
         reached.insert(key);
         let asks = match wanted.get(key) {
             Some(asks) => asks.clone(),
@@ -233,10 +237,36 @@ impl Partial<'_> {
     }
 }
 
+/// Semantic version order: prerelease identifiers compare as numbers where both
+/// are numbers, so `rc.10` follows `rc.2`.
+fn order(a: &str, b: &str) -> Ordering {
+    fn split(v: &str) -> (Vec<u64>, Option<&str>) {
+        let v = v.strip_prefix('v').unwrap_or(v);
+        let v = v.split('+').next().unwrap_or(v);
+        let (core, pre) = v.split_once('-').map_or((v, None), |(a, b)| (a, Some(b)));
+        (core.split('.').map(|p| p.parse().unwrap_or(0)).collect(), pre)
+    }
+    let ((a, pre_a), (b, pre_b)) = (split(a), split(b));
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    let core = (0..3).map(|i| at(&a, i).cmp(&at(&b, i))).find(|o| *o != Ordering::Equal);
+    core.unwrap_or_else(|| match (pre_a, pre_b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            // Numbers come before words; a shorter list before a longer one.
+            let key = |s: &str| {
+                s.split('.').map(|p| p.parse::<u64>().map_or_else(|_| (1, 0, p.to_string()), |n| (0, n, String::new()))).collect::<Vec<_>>()
+            };
+            key(a).cmp(&key(b))
+        }
+    })
+}
+
 fn comparator(version: &str, op: &str, p: &Partial) -> bool {
     let n = p.parts.len();
-    let at_least = |low: &str| cmp_versions(version, low) != Ordering::Less;
-    let below = |high: &str| cmp_versions(version, high) == Ordering::Less;
+    let at_least = |low: &str| order(version, low) != Ordering::Less;
+    let below = |high: &str| order(version, high) == Ordering::Less;
     if n == 0 {
         return !matches!(op, "<" | ">");
     }
@@ -248,12 +278,12 @@ fn comparator(version: &str, op: &str, p: &Partial) -> bool {
         "~" | "~>" => at_least(&p.full()) && below(&p.after(n.min(2))),
         ">=" => at_least(&p.full()),
         ">" if n < 3 => at_least(&p.after(n)),
-        ">" => cmp_versions(version, &p.full()) == Ordering::Greater,
+        ">" => order(version, &p.full()) == Ordering::Greater,
         "<" => below(&p.full()),
         "<=" if n < 3 => below(&p.after(n)),
-        "<=" => cmp_versions(version, &p.full()) != Ordering::Greater,
+        "<=" => order(version, &p.full()) != Ordering::Greater,
         _ if n < 3 => at_least(&p.full()) && below(&p.after(n)),
-        _ => cmp_versions(version, &p.full()) == Ordering::Equal,
+        _ => order(version, &p.full()) == Ordering::Equal,
     }
 }
 
@@ -432,6 +462,19 @@ mod tests {
         assert!(why.unwrap_err().downcast_ref::<Unreachable>().is_some());
     }
 
+    #[tokio::test]
+    async fn a_release_from_another_place_is_not_taken_for_the_base_files_own() {
+        let from = |source: &str, version: &str| {
+            format!("\n[[package]]\nname = \"p\"\nversion = \"{version}\"\nsource = \"{source}\"\nchecksum = \"{version}\"\n")
+        };
+        let (io, corp) = (crate::verify::CRATES_IO[0], "registry+https://crates.corp.example/index");
+        let lock = |corp_version: &str| format!("version = 4\n{}{}", from(io, "1.0.1"), from(corp, corp_version));
+        let (gh, finish) = registry(vec![]);
+        let why = check_added(&gh, "Cargo.lock", &lock("1.0.0"), &lock("1.0.1"), "p", "1.0.1").await.unwrap_err();
+        assert!(why.to_string().contains("cannot be checked"), "{why}");
+        assert!(finish().is_empty());
+    }
+
     fn crates(packages: &[(&str, &str, &str)]) -> String {
         let mut text = "version = 4\n".to_string();
         for (name, version, checksum) in packages {
@@ -492,6 +535,7 @@ mod tests {
             ("1.2.9", "<=1.2"),
             ("1.0.0-rc.2", "^1.0.0-rc.1"),
             ("1.2.5", "1.2"),
+            ("1.0.0-rc.10", ">=1.0.0-rc.2"),
         ];
         for (version, range) in yes {
             assert!(satisfies(version, range, false), "{version} {range}");
@@ -509,6 +553,7 @@ mod tests {
             ("1.5.0-rc.1", "^1.2.3"),
             ("1.0.0", "latest"),
             ("1.0.0", "file:../x"),
+            ("1.0.0-rc.2", ">=1.0.0-rc.10"),
         ];
         for (version, range) in no {
             assert!(!satisfies(version, range, false), "{version} {range}");

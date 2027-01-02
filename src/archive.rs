@@ -171,8 +171,9 @@ pub fn archive_day(state: &mut State, date: &str, report_dir: &Path, archive_dir
     let day = state.days.entry(date.to_string()).or_default();
     day.archived = true;
     day.archived_at = Some(now);
-    // Resolved findings now live in the archive; drop them from active state.
-    state.findings.retain(|_, t| !(t.day == date && t.status == Status::Resolved));
+    // Resolved findings now live in the archive; drop them from active state,
+    // except those whose issue is still open and is closed once it can be.
+    state.findings.retain(|_, t| !(t.day == date && t.status == Status::Resolved) || t.issue.as_ref().is_some_and(|i| i.unclosable));
     Ok(())
 }
 

@@ -1204,6 +1204,17 @@ async fn publish(
     // Rebuilt without what could not be checked, the branch would lose upgrades.
     if unreachable && existing.is_some() {
         tracing::warn!("{name}: leaving the open fix PR as it is until the registry answers");
+        // What was not proposed after all has used no attempt.
+        let mut groups_held = BTreeSet::new();
+        for (key, line, file) in &fixed {
+            groups_held.insert((key, line));
+            for t in state.group_mut(key) {
+                if t.status == Status::Open && &t.finding.file == file && in_line(&t.finding, line) {
+                    t.fix_attempts = t.fix_attempts.saturating_sub(1);
+                }
+            }
+        }
+        stats.groups_fixed -= groups_held.len();
         return Ok(());
     }
     if fixed.is_empty() {
@@ -2420,6 +2431,24 @@ mod tests {
             assert_eq!((t.status, t.fix_attempts), (Status::Open, 0));
             assert!(t.note.as_deref().is_some_and(|n| n.contains("registry could not be reached")), "{t:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_held_back_by_another_ones_registry_uses_no_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let files = [("Cargo.lock", cargo_p("1.0.0")), ("requirements.txt", "q==1.0.0\n".to_string())];
+        let (remote, _) = seeded(root.path(), &[(files[0].0, &files[0].1), (files[1].0, &files[1].1)]);
+        let mut state = open_cargo();
+        state.findings.extend(open_packages(&["q"]).findings);
+        let handed = handed_cargo(root.path(), &remote, &cargo_p("1.0.1"));
+        let mut bundle = Bundle::read(&handed, "o/r").unwrap();
+        let files = vec![("requirements.txt".into(), Some(b"q==1.0.1\n".to_vec()))];
+        bundle.steps.push(Step { key: "o/r|PyPI|q".into(), line: "1".into(), file: "requirements.txt".into(), files });
+        bundle.write(&handed, "o/r").unwrap();
+        let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
+        let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
+        assert_eq!((stats.groups_fixed, stats.groups_failed, requests.len()), (0, 0, 1));
+        assert!(state.findings.values().all(|t| t.fix_attempts == 0 && t.status == Status::Open), "{state:?}");
     }
 
     #[tokio::test]
