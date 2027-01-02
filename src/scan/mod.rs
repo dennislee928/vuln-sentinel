@@ -10,7 +10,7 @@ use anyhow::Result;
 use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX_LOCKFILES_PER_REPO: usize = 60;
 
@@ -24,6 +24,10 @@ pub struct ScanResult {
     pub unread: Vec<(String, String, String)>,
     /// (repository, file) of every dependency file that was read.
     pub read: HashSet<(String, String)>,
+    /// Repositories with a line that was left out of a file that was read.
+    pub partial: HashSet<String>,
+    /// By repository, the Python packages named without an exact version.
+    pub unpinned: HashMap<String, BTreeSet<String>>,
     pub findings: Vec<Finding>,
 }
 
@@ -37,6 +41,10 @@ pub struct RepoDeps {
     /// (file, why)
     pub unread: Vec<(String, String)>,
     pub read: Vec<String>,
+    /// A line was left out of a file that was read: what it names is not known.
+    pub partial: bool,
+    /// Python packages named without an exact version.
+    pub unpinned: BTreeSet<String>,
 }
 
 /// List dependency files on the default branch and parse them.
@@ -67,13 +75,19 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
     for p in paths.split_off(paths.len().min(MAX_LOCKFILES_PER_REPO)) {
         out.unread.push((p, format!("over the limit of {MAX_LOCKFILES_PER_REPO} dependency files")));
     }
+    // What each file that was read includes.
+    let mut includes = Vec::new();
     for p in paths {
         match gh.raw_file(&repo.full_name, &p, &repo.default_branch).await? {
             Some(content) => match lockfiles::parse(&p, &content) {
                 Ok(deps) => {
                     for why in lockfiles::skipped(&p, &content) {
                         tracing::warn!("scan: {}: {p} {why}", repo.full_name);
+                        out.partial = true;
                     }
+                    out.partial |= lockfiles::direct_references(&p, &content);
+                    out.unpinned.extend(lockfiles::unpinned_names(&p, &content));
+                    includes.push((p.clone(), lockfiles::includes(&p, &content)));
                     out.deps.extend(deps);
                     out.read.push(p);
                 }
@@ -84,6 +98,16 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
             },
             None => out.unread.push((p, "cannot be read".into())),
         }
+    }
+    // A pin may have moved into an included file, so a file is read in full only
+    // with everything it includes. Repeat: an include may include in turn.
+    while let Some((file, line)) = includes.iter().find_map(|(file, included)| {
+        let read = |target: &Option<String>| target.as_ref().is_some_and(|t| out.read.contains(t));
+        let missing = included.iter().find(|(_, target)| !read(target))?;
+        out.read.contains(file).then(|| (file.clone(), missing.0))
+    }) {
+        out.read.retain(|f| f != &file);
+        out.unread.push((file, format!("includes a file that is not read (line {line})")));
     }
     Ok(out)
 }
@@ -100,7 +124,13 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
     let mut all: Vec<(String, Dep)> = Vec::new();
     for (name, r) in per_repo {
         match r {
-            Ok(RepoDeps { deps, incomplete, unread, read }) => {
+            Ok(RepoDeps { deps, incomplete, unread, read, partial, unpinned }) => {
+                if !unpinned.is_empty() {
+                    res.unpinned.insert(name.clone(), unpinned);
+                }
+                if partial {
+                    res.partial.insert(name.clone());
+                }
                 res.read.extend(read.into_iter().map(|file| (name.clone(), file)));
                 res.unread.extend(unread.into_iter().map(|(file, why)| (name.clone(), file, why)));
                 // "name: reason" keeps the repository out of the resolved set.

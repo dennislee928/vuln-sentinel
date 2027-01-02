@@ -93,6 +93,8 @@ A source that is missing its key, or that errors, is shown in the report as *ski
 
 When fixing and pushing run in [separate jobs](#fixing-and-pushing-in-separate-jobs), only `Cargo.lock`, `package-lock.json` (version 3), `go.mod` and `requirements*.txt` without file hashes are upgraded.
 
+A requirements file that includes (`-r`) or is constrained by (`-c`) a file the scan does not read — any file not named `requirements*.txt`, or a URL — keeps its findings open, because a pin may have moved there. The same holds for closing issues the state does not know of, which also waits while a requirements line is left out (a local path, a URL or a template placeholder), and leaves alone a package the requirements name without an exact `==` version.
+
 A change is committed only after re-parsing the lockfile confirms the vulnerable version is gone.
 
 ## Merge policy

@@ -4,7 +4,7 @@ use crate::model::{compat_line, Finding};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +98,12 @@ pub struct State {
     pub tracker_issue: Option<u64>,
     #[serde(default)]
     pub tracker_hash: u64,
+    /// Repositories whose latest scan read every dependency file, and when.
+    #[serde(default)]
+    pub clean_scans: BTreeMap<String, DateTime<Utc>>,
+    /// In those repositories, the Python packages named without an exact version.
+    #[serde(default)]
+    pub unpinned: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Default, PartialEq)]

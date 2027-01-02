@@ -352,6 +352,16 @@ impl App {
         let scanned: HashSet<String> =
             list.iter().map(|r| r.full_name.clone()).filter(|n| !failed.contains(n.as_str()) && !failed.contains("osv match")).collect();
         let r = self.state.reconcile(&findings, &scanned, &self.date, Utc::now());
+        for repo in &list {
+            let name = &repo.full_name;
+            self.state.unpinned.remove(name);
+            if scanned.contains(name) && !partly.contains(name.as_str()) && !res.partial.contains(name) {
+                self.state.clean_scans.insert(name.clone(), Utc::now());
+                self.state.unpinned.extend(res.unpinned.get(name).map(|packages| (name.clone(), packages.clone())));
+            } else {
+                self.state.clean_scans.remove(name);
+            }
+        }
         tracing::info!(
             "scan: {} repos, {} deps, {} findings ({} new, {} resolved, {} reopened)",
             res.repos_scanned,
@@ -381,6 +391,12 @@ impl App {
             tracker_repo: self.opts.tracker_repo.clone(),
             tracker_branch: self.opts.tracker_branch.clone(),
             report_dir: self.opts.report_dir.display().to_string(),
+            // Who has written this tool's issues: the App, and before it the
+            // owner's own token. The owner is who reviews its pull requests.
+            authors: std::iter::once(identity::BOT_LOGIN.to_string())
+                .chain(self.opts.fix_reviewers.iter().cloned())
+                .chain(self.opts.fix_assignees.iter().cloned())
+                .collect(),
         }
     }
 
@@ -454,6 +470,11 @@ impl App {
         let cfg = self.fix_cfg();
         let st = fix::advance_prs(&self.gh, &mut self.state, &cfg).await?;
         tracing::info!("advance PRs: {st:?}");
+        // The App's own pull requests, also those no state remembers.
+        if cfg.bot_authored_only {
+            let repos = self.repos().await?;
+            fix::tidy_prs(&self.gh, &repos, &cfg).await;
+        }
         let targets: HashSet<String> = self.state.unresolved().map(|t| t.finding.repo.clone()).collect();
         if !targets.is_empty() {
             self.scan(Some(targets)).await?;
@@ -680,6 +701,27 @@ mod e2e;
 mod cli_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn verify_looks_at_the_apps_pull_requests_without_any_state() {
+        use crate::github::tests::{json_response, mock};
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, finish) = mock(vec![json_response("[]", "")]);
+        let mut app = app(dir.path(), &["verify", "--fix-reviewers", "owner"], gh);
+        app.opts.auth_mode = Some("app".into());
+        assert_eq!(app.ticket_cfg().authors, [identity::BOT_LOGIN, "owner"]);
+        app.repos = Some(vec![repos::Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        }]);
+        app.verify().await.unwrap();
+        assert!(finish()[0].starts_with("GET /repos/o/r/pulls?state=open"));
+    }
+
     #[test]
     fn the_go_version_set_reaches_the_fixer() {
         let dir = tempfile::tempdir().unwrap();
@@ -756,11 +798,98 @@ mod cli_tests {
         open.status = state::Status::Open;
         open.finding.file = "yarn.lock".into();
         app.state.findings.insert(open.finding.key(), open);
+        app.state.clean_scans.insert("o/r".into(), Utc::now());
         for unresolved in [1, 1, 0] {
             app.scan(None).await.unwrap();
+            // Only a scan that read everything lets anything be closed.
+            assert_eq!(app.state.clean_scans.contains_key("o/r"), unresolved == 0);
             assert_eq!(app.state.unresolved().count(), unresolved);
         }
         finish();
+    }
+
+    #[tokio::test]
+    async fn requirements_left_unread_keep_a_scan_from_counting_as_clean() {
+        use crate::github::tests::{json_response, mock_with};
+        // (files, findings still unresolved, whether the scan is clean)
+        type Case = (&'static [(&'static str, &'static str)], usize, bool);
+        let cases: [Case; 15] = [
+            (&[("requirements.txt", "-r base.txt\n")], 1, false),
+            (&[("requirements.txt", "--constraint=pins.txt\n")], 1, false),
+            (&[("requirements.txt", "-chttps://example.com/c.txt\n")], 1, false),
+            (&[("requirements.txt", "--requirement \\\n base.txt\n")], 1, false),
+            // Included by a file that is itself included.
+            (&[("requirements.txt", "-r requirements-dev.txt\n"), ("requirements-dev.txt", "-r base.txt\n")], 1, false),
+            // Every included file is read for itself.
+            (&[("requirements.txt", "-r ./requirements-dev.txt # tools\n"), ("requirements-dev.txt", "-c requirements.txt\n")], 0, true),
+            (&[("sub/requirements.txt", "-r ../requirements.txt\n"), ("requirements.txt", "")], 0, true),
+            // A line left out may be the package; what the file does name is read.
+            (&[("requirements.txt", "vendor/p-1.0.tar.gz\n")], 0, false),
+            (&[("requirements.txt", "./vendor/p-1.0.tar.gz\n")], 0, false),
+            (&[("requirements.txt", "p @ https://example.com/p-1.0.tar.gz\n")], 0, false),
+            (&[("requirements.txt", "-e git+https://example.com/p.git#egg=p\n")], 0, false),
+            (&[("requirements.txt", "-e vendor/p\n")], 0, false),
+            (&[("requirements.txt", "p @ file:./vendor/p\n")], 0, false),
+            (&[("requirements.txt", "-e .[dev]\n")], 0, true),
+            (&[("requirements.txt", "-e .\n--index-url https://example.com/simple\n")], 0, true),
+        ];
+        for (files, unresolved, clean) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (gh, _finish) = mock_with(move |request| {
+                if request.starts_with("GET /repos/o/r/git/trees/") {
+                    let blobs: Vec<_> = files.iter().map(|(p, _)| serde_json::json!({"type": "blob", "path": p})).collect();
+                    return json_response(&serde_json::json!({"tree": blobs}).to_string(), "");
+                }
+                let found = files.iter().find(|(p, _)| request.starts_with(&format!("GET /repos/o/r/contents/{p}?")));
+                let text = found.unwrap_or_else(|| panic!("{request}")).1;
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+            });
+            let mut app = app(dir.path(), &["scan"], gh);
+            app.repos = Some(vec![repos::Repo {
+                full_name: "o/r".into(),
+                default_branch: "main".into(),
+                archived: false,
+                fork: false,
+                private: false,
+                has_issues: true,
+                can_push: None,
+            }]);
+            let mut open = tracked("o/r");
+            open.status = state::Status::Open;
+            open.finding.file = files[0].0.into();
+            app.state.findings.insert(open.finding.key(), open);
+            app.state.clean_scans.insert("o/r".into(), Utc::now());
+            app.scan(None).await.unwrap();
+            let got = (app.state.unresolved().count(), app.state.clean_scans.contains_key("o/r"));
+            assert_eq!(got, (unresolved, clean), "{files:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn packages_named_without_an_exact_version_are_recorded() {
+        use crate::github::tests::{json_response, mock};
+        let dir = tempfile::tempdir().unwrap();
+        let text = "Ranged_One>=1.0,<=1.0\nwild==1.*\ncapped<=1.0 # why\nbare\nsplit\\\n==1.0\nexact==1.0\n-r requirements.txt\n";
+        let tree = json_response(r#"{"tree":[{"type":"blob","path":"requirements.txt"}]}"#, "");
+        let file = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+        // The last answer is OSV's: nothing is known about the exact pin.
+        let (mut gh, finish) = mock(vec![tree, file, json_response(r#"{"results":[{},{}]}"#, "")]);
+        gh.osv = Some(gh.api_base());
+        let mut app = app(dir.path(), &["scan"], gh);
+        app.repos = Some(vec![repos::Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        }]);
+        app.scan(None).await.unwrap();
+        assert_eq!(finish().len(), 3);
+        let saved = serde_json::to_value(&app.state).unwrap();
+        assert!(app.state.clean_scans.contains_key("o/r"), "{saved}");
+        assert_eq!(saved["unpinned"]["o/r"], serde_json::json!(["bare", "capped", "ranged-one", "split", "wild"]), "{saved}");
     }
 
     #[tokio::test]

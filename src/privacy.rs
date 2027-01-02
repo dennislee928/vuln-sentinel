@@ -48,6 +48,7 @@ fn named_repos(v: &Value, out: &mut BTreeSet<String>) {
 /// Every repository that state or an earlier output names.
 pub fn referenced(state: &State, dirs: &[&Path]) -> Result<BTreeSet<String>> {
     let mut out: BTreeSet<String> = state.findings.values().map(|t| t.finding.repo.clone()).collect();
+    out.extend(state.clean_scans.keys().cloned());
     let mut paths = Vec::new();
     for d in dirs {
         files(d, &mut paths)?;
@@ -175,6 +176,8 @@ pub async fn scrub_trackers(gh: &GitHub, state: &State, tracker_repo: &str, hidd
 
 pub fn purge_state(state: &mut State, hidden: &BTreeSet<String>) {
     state.findings.retain(|_, t| !hidden.contains(&t.finding.repo));
+    state.clean_scans.retain(|repo, _| !hidden.contains(repo));
+    state.unpinned.retain(|repo, _| !hidden.contains(repo));
 }
 
 #[cfg(test)]
@@ -223,6 +226,20 @@ mod tests {
             assert!(!text.contains("secret"), "{f}: {text}");
         }
         assert_eq!(referenced(&State::default(), &[&root]).unwrap(), set(&["me/open"]));
+    }
+
+    #[test]
+    fn a_clean_scan_of_a_hidden_repository_is_forgotten() {
+        let mut state = State::default();
+        for repo in ["me/secret", "me/open"] {
+            state.clean_scans.insert(repo.into(), chrono::Utc::now());
+            state.unpinned.insert(repo.into(), set(&["p"]));
+        }
+        // With no finding and no output naming it, the map is all that holds the name.
+        assert_eq!(referenced(&state, &[]).unwrap(), set(&["me/open", "me/secret"]));
+        purge_state(&mut state, &set(&["me/secret"]));
+        let saved = serde_json::to_string(&state).unwrap();
+        assert!(!saved.contains("me/secret") && saved.contains("me/open"), "{saved}");
     }
 
     #[tokio::test]

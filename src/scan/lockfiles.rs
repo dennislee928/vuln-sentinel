@@ -121,6 +121,77 @@ fn unpinned(line: &str) -> Option<&'static str> {
     (drive || relative).then_some("local path")
 }
 
+/// Whether a requirements file takes a package from a path or a URL: which
+/// package and version that is, is not known. `-e .` is the project itself.
+pub fn direct_references(path: &str, content: &str) -> bool {
+    kind(path) == Some("requirements")
+        && logical_lines(content.trim_start_matches('\u{feff}')).any(|(_, line)| {
+            if let Some(rest) = ["--editable", "-e"].iter().find_map(|option| line.strip_prefix(option)) {
+                let target = rest.trim_start_matches([' ', '\t', '=']).split_whitespace().next();
+                return !target.is_some_and(|t| t == "." || t.starts_with(".["));
+            }
+            // `name @ url` and `name @ file:path`; a marker after `;` is not one.
+            let named = line.split([';', '#']).next().unwrap_or_default();
+            let path_or_url = ["./", "../", "/", "${"].iter().any(|start| line.starts_with(start)) || line.contains("://");
+            !line.starts_with('-') && (path_or_url || named.contains('@'))
+        })
+}
+
+/// A package name as PyPI compares it.
+pub fn pypi_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['_', '.'], "-")
+}
+
+/// The packages a requirements file names without saying which version: none at
+/// all, a range or a wildcard.
+pub fn unpinned_names(path: &str, content: &str) -> Vec<String> {
+    if kind(path) != Some("requirements") {
+        return vec![];
+    }
+    logical_lines(content.trim_start_matches('\u{feff}'))
+        .filter(|(_, line)| unpinned(line).is_none() && !requirements(line).iter().any(|(_, version)| !version.contains('*')))
+        .filter_map(|(_, line)| {
+            let name = line.split(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c))).next()?;
+            name.starts_with(|c: char| c.is_ascii_alphanumeric()).then(|| pypi_name(name))
+        })
+        .collect()
+}
+
+/// The files a requirements file includes (`-r`) or is constrained by (`-c`):
+/// the line, and the path in the repository when the line names one.
+pub fn includes(path: &str, content: &str) -> Vec<(usize, Option<String>)> {
+    if kind(path) != Some("requirements") {
+        return vec![];
+    }
+    logical_lines(content.trim_start_matches('\u{feff}'))
+        .filter_map(|(n, line)| {
+            let rest = ["--requirement", "--constraint", "-r", "-c"].iter().find_map(|option| line.strip_prefix(option))?;
+            let target = rest.trim_start_matches([' ', '\t', '=']).split_whitespace().next();
+            Some((n, target.and_then(|target| beside(path, target))))
+        })
+        .collect()
+}
+
+/// `target` as a path from the repository root, read from the directory of
+/// `file`. None for a URL, a variable or anything outside the repository.
+fn beside(file: &str, target: &str) -> Option<String> {
+    if target.starts_with(['/', '#']) || target.contains([':', '$', '\\']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// The lines of a dependency file that are left out, and why.
 pub fn skipped(path: &str, content: &str) -> Vec<String> {
     if kind(path) != Some("requirements") {
