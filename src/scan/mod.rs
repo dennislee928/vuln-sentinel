@@ -10,7 +10,7 @@ use anyhow::Result;
 use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX_LOCKFILES_PER_REPO: usize = 60;
 
@@ -26,6 +26,8 @@ pub struct ScanResult {
     pub read: HashSet<(String, String)>,
     /// Repositories with a line that was left out of a file that was read.
     pub partial: HashSet<String>,
+    /// By repository, the Python packages named without an exact version.
+    pub unpinned: HashMap<String, BTreeSet<String>>,
     pub findings: Vec<Finding>,
 }
 
@@ -41,6 +43,8 @@ pub struct RepoDeps {
     pub read: Vec<String>,
     /// A line was left out of a file that was read: what it names is not known.
     pub partial: bool,
+    /// Python packages named without an exact version.
+    pub unpinned: BTreeSet<String>,
 }
 
 /// List dependency files on the default branch and parse them.
@@ -82,6 +86,7 @@ pub async fn repo_deps(gh: &GitHub, repo: &Repo) -> Result<RepoDeps> {
                         out.partial = true;
                     }
                     out.partial |= lockfiles::direct_references(&p, &content);
+                    out.unpinned.extend(lockfiles::unpinned_names(&p, &content));
                     includes.push((p.clone(), lockfiles::includes(&p, &content)));
                     out.deps.extend(deps);
                     out.read.push(p);
@@ -119,7 +124,10 @@ pub async fn scan(gh: &GitHub, http: &reqwest::Client, repos: &[Repo], today_ids
     let mut all: Vec<(String, Dep)> = Vec::new();
     for (name, r) in per_repo {
         match r {
-            Ok(RepoDeps { deps, incomplete, unread, read, partial }) => {
+            Ok(RepoDeps { deps, incomplete, unread, read, partial, unpinned }) => {
+                if !unpinned.is_empty() {
+                    res.unpinned.insert(name.clone(), unpinned);
+                }
                 if partial {
                     res.partial.insert(name.clone());
                 }

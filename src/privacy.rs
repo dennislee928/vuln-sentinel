@@ -177,6 +177,7 @@ pub async fn scrub_trackers(gh: &GitHub, state: &State, tracker_repo: &str, hidd
 pub fn purge_state(state: &mut State, hidden: &BTreeSet<String>) {
     state.findings.retain(|_, t| !hidden.contains(&t.finding.repo));
     state.clean_scans.retain(|repo, _| !hidden.contains(repo));
+    state.unpinned.retain(|repo, _| !hidden.contains(repo));
 }
 
 #[cfg(test)]
@@ -232,6 +233,7 @@ mod tests {
         let mut state = State::default();
         for repo in ["me/secret", "me/open"] {
             state.clean_scans.insert(repo.into(), chrono::Utc::now());
+            state.unpinned.insert(repo.into(), set(&["p"]));
         }
         // With no finding and no output naming it, the map is all that holds the name.
         assert_eq!(referenced(&state, &[]).unwrap(), set(&["me/open", "me/secret"]));

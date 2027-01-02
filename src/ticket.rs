@@ -2,6 +2,7 @@
 //! repository, plus one rolling tracker issue in the ops repository.
 use crate::github::GitHub;
 use crate::model::{cmp_versions, code, known_severity, safe_id};
+use crate::scan::lockfiles::pypi_name;
 use crate::state::{distinct_vulns, IssueRef, State, Status, Tracked};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -258,6 +259,12 @@ async fn close_gone(
             // A finding still there, or an issue the state follows itself.
             if state.findings.values().any(|t| &t.group() == group && (t.status != Status::Resolved || t.issue.is_some())) {
                 continue;
+            }
+            // A package named without an exact version may still be the one.
+            if let Some(("PyPI", package)) = group[prefix.len()..].split_once('|') {
+                if state.unpinned.get(repo).is_some_and(|names| names.contains(&pypi_name(package))) {
+                    continue;
+                }
             }
             for issue in found {
                 let body = issue["body"].as_str().unwrap_or_default();
@@ -775,6 +782,21 @@ mod tests {
             assert_eq!(sync(&gh, &mut state, repos, &owners_cfg()).await.unwrap().closed, 0);
         }
         assert!(finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_issue_of_a_package_named_without_an_exact_version_stays_open() {
+        use crate::github::tests::mock;
+        let mut state: State = serde_json::from_value(json!({"findings": {}, "days": {}, "unpinned": {"me/a": ["ranged-one"]}})).unwrap();
+        state.clean_scans = scanned_clean(0).clean_scans;
+        let group = "me/a|PyPI|Ranged_One".to_string();
+        let mut issue = left_over(1, "x", "open", crate::identity::BOT_LOGIN);
+        issue["body"] = json!(format!("{}\n<sub>{FOOTER}</sub>", marker(&group)));
+        let cache = HashMap::from([("me/a".to_string(), HashMap::from([(group, vec![issue])]))]);
+        let (gh, finish) = mock(vec![]);
+        let mut stats = TicketStats::default();
+        close_gone(&gh, &state, &["me/a".to_string()].into(), cache, &owners_cfg(), &mut stats).await;
+        assert_eq!((stats.closed, finish().len()), (0, 0));
     }
 
     #[tokio::test]

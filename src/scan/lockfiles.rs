@@ -126,11 +126,35 @@ fn unpinned(line: &str) -> Option<&'static str> {
 pub fn direct_references(path: &str, content: &str) -> bool {
     kind(path) == Some("requirements")
         && logical_lines(content.trim_start_matches('\u{feff}')).any(|(_, line)| {
-            let editable = ["--editable", "-e"].iter().find_map(|option| line.strip_prefix(option));
-            let target = editable.map(|rest| rest.trim_start_matches([' ', '\t', '=']));
-            let target = target.unwrap_or(if line.starts_with('-') { "" } else { line });
-            ["./", "../", "/", "${"].iter().any(|start| target.starts_with(start)) || target.contains("://")
+            if let Some(rest) = ["--editable", "-e"].iter().find_map(|option| line.strip_prefix(option)) {
+                let target = rest.trim_start_matches([' ', '\t', '=']).split_whitespace().next();
+                return !target.is_some_and(|t| t == "." || t.starts_with(".["));
+            }
+            // `name @ url` and `name @ file:path`; a marker after `;` is not one.
+            let named = line.split([';', '#']).next().unwrap_or_default();
+            let path_or_url = ["./", "../", "/", "${"].iter().any(|start| line.starts_with(start)) || line.contains("://");
+            !line.starts_with('-') && (path_or_url || named.contains('@'))
         })
+}
+
+/// A package name as PyPI compares it.
+pub fn pypi_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['_', '.'], "-")
+}
+
+/// The packages a requirements file names without saying which version: none at
+/// all, a range or a wildcard.
+pub fn unpinned_names(path: &str, content: &str) -> Vec<String> {
+    if kind(path) != Some("requirements") {
+        return vec![];
+    }
+    logical_lines(content.trim_start_matches('\u{feff}'))
+        .filter(|(_, line)| unpinned(line).is_none() && !requirements(line).iter().any(|(_, version)| !version.contains('*')))
+        .filter_map(|(_, line)| {
+            let name = line.split(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c))).next()?;
+            name.starts_with(|c: char| c.is_ascii_alphanumeric()).then(|| pypi_name(name))
+        })
+        .collect()
 }
 
 /// The files a requirements file includes (`-r`) or is constrained by (`-c`):

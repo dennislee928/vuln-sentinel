@@ -354,8 +354,10 @@ impl App {
         let r = self.state.reconcile(&findings, &scanned, &self.date, Utc::now());
         for repo in &list {
             let name = &repo.full_name;
+            self.state.unpinned.remove(name);
             if scanned.contains(name) && !partly.contains(name.as_str()) && !res.partial.contains(name) {
                 self.state.clean_scans.insert(name.clone(), Utc::now());
+                self.state.unpinned.extend(res.unpinned.get(name).map(|packages| (name.clone(), packages.clone())));
             } else {
                 self.state.clean_scans.remove(name);
             }
@@ -811,7 +813,7 @@ mod cli_tests {
         use crate::github::tests::{json_response, mock_with};
         // (files, findings still unresolved, whether the scan is clean)
         type Case = (&'static [(&'static str, &'static str)], usize, bool);
-        let cases: [Case; 12] = [
+        let cases: [Case; 15] = [
             (&[("requirements.txt", "-r base.txt\n")], 1, false),
             (&[("requirements.txt", "--constraint=pins.txt\n")], 1, false),
             (&[("requirements.txt", "-chttps://example.com/c.txt\n")], 1, false),
@@ -826,6 +828,9 @@ mod cli_tests {
             (&[("requirements.txt", "./vendor/p-1.0.tar.gz\n")], 0, false),
             (&[("requirements.txt", "p @ https://example.com/p-1.0.tar.gz\n")], 0, false),
             (&[("requirements.txt", "-e git+https://example.com/p.git#egg=p\n")], 0, false),
+            (&[("requirements.txt", "-e vendor/p\n")], 0, false),
+            (&[("requirements.txt", "p @ file:./vendor/p\n")], 0, false),
+            (&[("requirements.txt", "-e .[dev]\n")], 0, true),
             (&[("requirements.txt", "-e .\n--index-url https://example.com/simple\n")], 0, true),
         ];
         for (files, unresolved, clean) in cases {
@@ -858,6 +863,33 @@ mod cli_tests {
             let got = (app.state.unresolved().count(), app.state.clean_scans.contains_key("o/r"));
             assert_eq!(got, (unresolved, clean), "{files:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn packages_named_without_an_exact_version_are_recorded() {
+        use crate::github::tests::{json_response, mock};
+        let dir = tempfile::tempdir().unwrap();
+        let text = "Ranged_One>=1.0,<=1.0\nwild==1.*\ncapped<=1.0 # why\nbare\nsplit\\\n==1.0\nexact==1.0\n-r requirements.txt\n";
+        let tree = json_response(r#"{"tree":[{"type":"blob","path":"requirements.txt"}]}"#, "");
+        let file = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+        // The last answer is OSV's: nothing is known about the exact pin.
+        let (mut gh, finish) = mock(vec![tree, file, json_response(r#"{"results":[{},{}]}"#, "")]);
+        gh.osv = Some(gh.api_base());
+        let mut app = app(dir.path(), &["scan"], gh);
+        app.repos = Some(vec![repos::Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        }]);
+        app.scan(None).await.unwrap();
+        assert_eq!(finish().len(), 3);
+        let saved = serde_json::to_value(&app.state).unwrap();
+        assert!(app.state.clean_scans.contains_key("o/r"), "{saved}");
+        assert_eq!(saved["unpinned"]["o/r"], serde_json::json!(["bare", "capped", "ranged-one", "split", "wild"]), "{saved}");
     }
 
     #[tokio::test]
