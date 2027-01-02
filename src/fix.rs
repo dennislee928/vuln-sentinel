@@ -475,6 +475,8 @@ thread_local! {
     static AFTER_FIXERS: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     /// Lets a test make the fixers of some packages take long.
     static SLOW: std::cell::Cell<Option<&'static [(&'static str, u64)]>> = const { std::cell::Cell::new(None) };
+    /// What such a fixer has written to its file by the time it is stopped.
+    static HALFWAY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Command lines that move `name` to `target` without leaving its major, tried
@@ -963,6 +965,13 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
     // A fixer that hangs must not cost the job its bundle: `fix-build` stops in
     // time, and what finished is handed over.
     let deadline = tokio::time::Instant::now() + cfg.build_budget;
+    // Listed before any fixer runs: one that is stopped leaves the clone half changed.
+    let planned: Vec<(String, String, String)> = groups
+        .iter()
+        .flat_map(|g| g.files.keys().map(move |file| (g, file)))
+        .filter(|(g, file)| below_target(&dir, file, g))
+        .map(|(g, file)| (g.key.clone(), g.line.clone(), file.clone()))
+        .collect();
     let mut slots = 0;
     let mut cut_off = false;
     'groups: for g in groups {
@@ -1020,13 +1029,10 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
     }
     // What the push job must not take for "no longer needed".
     if cut_off {
-        for g in groups {
-            for file in g.files.keys().filter(|file| below_target(&dir, file, g)) {
-                let id = (g.key.clone(), g.line.clone(), file.clone());
-                let handed = bundle.steps.iter().any(|s| (&s.key, &s.line, &s.file) == (&g.key, &g.line, file));
-                if !handed && !bundle.unfinished.contains(&id) {
-                    bundle.unfinished.push(id);
-                }
+        for id in planned {
+            let handed = bundle.steps.iter().any(|s| (&s.key, &s.line, &s.file) == (&id.0, &id.1, &id.2));
+            if !handed && !bundle.unfinished.contains(&id) {
+                bundle.unfinished.push(id);
             }
         }
     }
@@ -1045,6 +1051,9 @@ type Upgraded = std::result::Result<(Vec<(String, Option<Vec<u8>>)>, bool), Stri
 async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String], narrow: bool) -> Result<Upgraded> {
     #[cfg(test)]
     if let Some((_, time)) = SLOW.get().into_iter().flatten().find(|(p, _)| *p == g.package) {
+        if let Some(content) = HALFWAY.get() {
+            std::fs::write(dir.join(file), content)?;
+        }
         tokio::time::sleep(Duration::from_secs(*time)).await;
     }
     let before = lines_in(dir, file, g);
@@ -1265,7 +1274,8 @@ async fn publish(
     let mut unfinished: BTreeSet<String> = BTreeSet::new();
     for id @ (key, line, file) in bundle.unfinished.iter().filter(|_| existing.is_some()) {
         let Some(g) = groups.iter().find(|g| &g.key == key && &g.line == line) else { continue };
-        if fixed.contains(id) {
+        // Nor is one that a handed-over step lifted along the way.
+        if fixed.contains(id) || !below_target(&clean, file, g) {
             continue;
         }
         // An empty step: it had the time to finish, and counts as failed.
@@ -3004,7 +3014,10 @@ mod tests {
     #[tokio::test]
     async fn a_fixer_that_hangs_is_cut_off_and_what_finished_is_handed_over() {
         // It had nearly all the time: failed, so that it does not come first forever.
+        // What it had written by then, to later upgrades too, is not handed over.
+        HALFWAY.set(Some("a==1.0.1\nb==1.0.1\nc==1.0.1\n"));
         let (steps, unfinished) = built_in_time(&[("b", 600)]).await;
+        HALFWAY.set(None);
         assert_eq!(steps, [("a".to_string(), true), ("b".to_string(), false)]);
         assert_eq!(unfinished, ["b", "c"]);
         // One that only got what was left over was not reached, and uses no attempt.
@@ -3054,5 +3067,32 @@ mod tests {
         let of = |p: &str| state.findings.values().find(|t| t.finding.package == p).unwrap();
         assert_eq!((of("b").status, of("b").fix_attempts), (Status::Open, 3));
         assert!(of("b").note.as_deref().is_some_and(|n| n.contains("does not finish in time")), "{state:?}");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_came_with_another_ones_step_is_not_unfinished() {
+        let go_mod = |a: &str, b: &str| format!("module m\n\ngo 1.22\n\nrequire (\n\texample.com/a v{a}\n\texample.com/b v{b}\n)\n");
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("go.mod", &go_mod("1.0.0", "1.0.0"))]);
+        let base_sha = git(&remote, &["rev-parse", "main"]).trim().to_string();
+        let mut state = State::default();
+        for package in ["example.com/a", "example.com/b"] {
+            let mut t = tracked("o/r", Status::FixProposed, 1);
+            t.finding.package = package.into();
+            state.findings.insert(t.finding.key(), t);
+        }
+        let both = go_mod("1.0.1", "1.0.1");
+        let step = Step {
+            key: "o/r|Go|example.com/a".into(),
+            line: "1".into(),
+            file: "go.mod".into(),
+            files: vec![("go.mod".into(), Some(both.clone().into_bytes()))],
+        };
+        let unfinished = vec![("o/r|Go|example.com/b".into(), "1".into(), "go.mod".into())];
+        let handed = root.path().join("handed");
+        Bundle { base_sha, steps: vec![step], unfinished, ..Default::default() }.write(&handed, "o/r").unwrap();
+        let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
+        stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
+        assert_eq!(git(&remote, &["show", "fix:go.mod"]), both);
     }
 }
