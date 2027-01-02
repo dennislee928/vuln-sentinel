@@ -236,6 +236,22 @@ pub fn code(text: &str) -> String {
     format!("`{}`", plain(text))
 }
 
+/// An advisory id as link text or in a list: a feed chose it, so only what ids
+/// are made of is kept.
+pub fn safe_id(id: &str) -> String {
+    let s: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || "-._:".contains(*c)).take(80).collect();
+    if s.is_empty() {
+        "?".into()
+    } else {
+        s
+    }
+}
+
+/// A severity a feed gave, if it is one of the known ones.
+pub fn known_severity(severity: Option<&str>) -> &'static str {
+    ["CRITICAL", "HIGH", "MEDIUM", "LOW"].into_iter().find(|k| severity == Some(*k)).unwrap_or("?")
+}
+
 /// Text that tries every way out of a code span and a line.
 #[cfg(test)]
 pub(crate) const HOSTILE: &str = "<img src=x> `a` [l](http://e) ![i](http://10.0.0.1/x) www.internal.example\n::error::y\r| @someone";
