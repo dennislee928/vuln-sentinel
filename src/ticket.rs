@@ -799,7 +799,8 @@ mod tests {
         let mut stats = TicketStats::default();
         close_gone(&gh, &state, &["me/a".to_string()].into(), cache.clone(), &owners_cfg(), &mut stats).await;
         let requests = finish();
-        assert!(stats.closed == 1 && requests[2].starts_with("PATCH /repos/me/a/issues/8 "), "{requests:?}");
+        assert!(stats.closed == 1 && requests.len() == 3, "{requests:?}");
+        assert!(requests[2].starts_with("PATCH /repos/me/a/issues/8 "), "{requests:?}");
 
         let (gh, finish) = mock(vec![]);
         let dry = TicketCfg { dry_run: true, ..owners_cfg() };
