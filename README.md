@@ -131,7 +131,7 @@ Known limit: "requires it" means that some release being checked asks for that n
 
 A refused upgrade takes no place in `max-fix-groups`. None of these rules apply to `fix` or `run`.
 
-The npm fixer puts back, as they were, the lock entries of releases npm did not change: an older npm would otherwise drop fields a newer one wrote, such as `libc`, and the change would be refused.
+The npm fixer puts back, as they were, the lock entries of releases npm did not change: an older npm would otherwise drop fields a newer one wrote, such as `libc`, and the change would be refused. Known limit: `peer` is restored too, so a package the upgrade turned from a peer into an ordinary dependency stays marked as a peer; `npm ci --omit=peer` would skip it.
 
 `fix-push` adds a "Fix results" section to the job summary: each upgrade tried, and whether it was made, refused or failed. Nothing is listed for a private repository, and addresses are left out.
 

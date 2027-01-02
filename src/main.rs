@@ -546,7 +546,7 @@ fn summary(title: &str, lines: &[String]) {
 fn append_summary(path: &Path, title: &str, lines: &[String]) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
-        let body = if lines.is_empty() { "- no upgrade was tried".to_string() } else { lines.join("\n") };
+        let body = if lines.is_empty() { "- no upgrade results to report".to_string() } else { lines.join("\n") };
         let _ = writeln!(f, "### {title}\n\n{body}\n");
     }
 }
@@ -884,6 +884,6 @@ mod cli_tests {
         append_summary(&path, "Fix results", &["- a".into(), "- b".into()]);
         append_summary(&path, "Fix results", &[]);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, "### Fix results\n\n- a\n- b\n\n### Fix results\n\n- no upgrade was tried\n\n");
+        assert_eq!(text, "### Fix results\n\n- a\n- b\n\n### Fix results\n\n- no upgrade results to report\n\n");
     }
 }

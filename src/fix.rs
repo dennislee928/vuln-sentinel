@@ -372,7 +372,8 @@ fn restore_untouched(path: &Path, before: &str) -> Result<()> {
         // The entry at this place, or the one npm moved here.
         let moved = || old.iter().filter(|(k, _)| installed(k).as_deref() == Some(&name)).map(|(_, was)| was).find(same);
         let Some(mut keep) = old.get(key).filter(same).or_else(moved).cloned() else { continue };
-        // How the package is depended on is the new tree's to say.
+        // Whether it is a development or an optional dependency is the new tree's
+        // to say. `peer` stays: npm versions mark it differently.
         for flag in ["dev", "optional", "devOptional"] {
             if keep.get(flag) != entry.get(flag) {
                 match (entry.get(flag), keep.as_object_mut()) {
@@ -1186,6 +1187,8 @@ fn upgrade_label(g: &Group, file: &str) -> String {
     format!("`{}` to `{}` in `{file}`", g.package, g.target)
 }
 
+const NOT_PUBLISHED: &str = "made, but not published";
+
 /// One line of the job summary. Anything that looks like an address is left out:
 /// the reasons quote lock files, which can name private hosts.
 fn report_line(repo: &str, upgrade: &str, why: Option<&str>, kept: bool) -> String {
@@ -1193,7 +1196,8 @@ fn report_line(repo: &str, upgrade: &str, why: Option<&str>, kept: bool) -> Stri
     let address =
         ADDRESS.get_or_init(|| regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'`|]*|[^\s"'`|]+@[^\s"'`|:]+:[^\s"'`|]+"#).unwrap());
     let outcome = match why {
-        None if kept => "made".to_string(),
+        // Until the pull request has it.
+        None if kept => NOT_PUBLISHED.to_string(),
         None => "not claimed: a later upgrade undid it".to_string(),
         Some(why) => address.replace_all(why, "(address)").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect(),
     };
@@ -1378,6 +1382,14 @@ async fn publish(
         }
         ok
     });
+    // One the deadline cancelled has no step, and was not tried here.
+    for id @ (key, line, file) in &bundle.unfinished {
+        let Some(g) = groups.iter().find(|g| &g.key == key && &g.line == line) else { continue };
+        if !results.iter().any(|(tried, ..)| tried == id) && below_target(&clean, file, g) {
+            results.push((id.clone(), upgrade_label(g, file), Some("not finished before the deadline".into())));
+        }
+    }
+    let first_line = stats.report.len();
     if !repo.private {
         for (id, upgrade, why) in &results {
             stats.report.push(report_line(name, upgrade, why.as_deref(), fixed.contains(id)));
@@ -1490,6 +1502,11 @@ async fn publish(
             .await?
         }
     };
+    for line in &mut stats.report[first_line..] {
+        if let Some(upgrade) = line.strip_suffix(NOT_PUBLISHED) {
+            *line = format!("{upgrade}made");
+        }
+    }
     let number = pr["number"].as_u64().unwrap_or(0);
     let _ = gh.post(&format!("/repos/{name}/issues/{number}/labels"), &json!({"labels": [crate::ticket::LABEL, "security"]})).await;
     let review_asked = asked_head(state, name, number);
@@ -3178,6 +3195,16 @@ mod tests {
             assert!(posted(&requests[2]).contains("- `b` 1.0.1 in `requirements.txt`"), "{requests:?}");
             assert!(git(&remote, &["branch", "--list", "fix"]).is_empty(), "pushed");
             assert!(state.findings.values().all(|t| t.status == Status::FixProposed && t.fix_attempts == 1), "{state:?}");
+            let line = |p: &str| stats.report.iter().find(|l| l.contains(&format!(" `{p}` to "))).cloned().unwrap_or_default();
+            assert!(line("b").ends_with(": not finished before the deadline"), "{:?}", stats.report);
+            // One that was made reached no pull request.
+            assert!(
+                line("a").is_empty()
+                    || line("a").ends_with(": not finished before the deadline")
+                    || line("a").ends_with(": made, but not published"),
+                "{:?}",
+                stats.report
+            );
         }
         // One that never finishes leaves the PR at the limit, and the rest is rebuilt.
         let steps = vec![step("a", Some(upgraded)), step("b", None)];
@@ -3223,7 +3250,7 @@ mod tests {
         let line = report_line("o/r", "`p`", Some(why), false);
         assert!(!line.contains("secret") && !line.contains("pw") && !line.contains('\n'), "{line}");
         assert!(line.contains("refused: entry \"x\": from (address) and (address)"), "{line}");
-        assert_eq!(report_line("o/r", "`p`", None, true), "- `o/r` `p`: made");
+        assert_eq!(report_line("o/r", "`p`", None, true), "- `o/r` `p`: made, but not published");
         assert!(report_line("o/r", "`p`", None, false).contains("a later upgrade undid it"));
     }
 
