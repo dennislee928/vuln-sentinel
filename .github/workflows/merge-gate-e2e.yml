@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
           # Not a scan-only repository: this opens a probe PR. The stage 0 lab is here for such probes.
-          { grep -hvE '^\s*(#|$)' rollout/stage*.txt; awk '!/^#/ {print $1}' rollout/stage0.txt; } | grep -xF "$REPO" >/dev/null
+          { grep -hvE '^\s*(#|$)' rollout/stage*.txt; awk '!/^#/ {print $1}' rollout/stage0.txt; } | grep -xF -- "$REPO" >/dev/null
           echo "owner=${REPO%%/*}" >> "$GITHUB_OUTPUT"
           echo "name=${REPO##*/}" >> "$GITHUB_OUTPUT"
       - name: Generate App token scoped to the target

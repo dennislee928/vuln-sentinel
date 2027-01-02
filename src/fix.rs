@@ -20,6 +20,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -62,6 +63,9 @@ pub struct FixStats {
     /// Repositories where something the owner relies on failed (approval rule,
     /// review request, push). The command exits non-zero.
     pub errors: usize,
+    /// What became of each upgrade, one line each. Public repositories only, and
+    /// no address of any kind: it is shown on the run's page.
+    pub report: Vec<String>,
 }
 
 struct Group {
@@ -212,7 +216,9 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
     cmd.args(args);
     #[cfg(test)]
     cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
-    let fut = cmd
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
         .current_dir(dir)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .env("YARN_IGNORE_PATH", "1")
@@ -235,16 +241,41 @@ async fn sh_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, String)]) -
         .env("COMPOSER_NO_INTERACTION", "1")
         .env("GOFLAGS", "-mod=mod")
         .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(900), fut)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot run {prog} (is it installed?)"))?;
+    // A timeout, here or around the whole upgrade, must also end what it started.
+    let mut group = ProcessGroup(child.id());
+    let out = tokio::time::timeout(Duration::from_secs(900), child.wait_with_output())
         .await
         .with_context(|| format!("{prog} timed out"))?
-        .with_context(|| format!("cannot run {prog} (is it installed?)"))?;
+        .with_context(|| format!("cannot run {prog}"))?;
+    group.0 = None;
     if !out.status.success() {
         let err = redact(&String::from_utf8_lossy(&out.stderr));
         bail!("{prog} {}: {}", redact(&args.join(" ")), err.chars().rev().take(400).collect::<String>().chars().rev().collect::<String>());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// An upgrade that was tried: (group, line, file), how to name it, and why it
+/// was not made, if it was not.
+type Tried = ((String, String, String), String, Option<String>);
+
+/// Kills the process group a command leads, unless the command was waited for.
+struct ProcessGroup(Option<u32>);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.0.and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 1) {
+            // SAFETY: `killpg` takes no pointers. The leader has not been waited
+            // for, so the group id is still its own.
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
+    }
 }
 
 /// Tests must not be able to touch this machine's git settings or logins.
@@ -322,6 +353,58 @@ fn edit_package_json(path: &Path, name: &str, target: &str, line: Option<&str>, 
     serde::Serialize::serialize(&v, &mut ser)?;
     buf.push(b'\n');
     std::fs::write(path, buf)?;
+    Ok(())
+}
+
+/// Put back, as they were, the lock entries of releases npm did not change. npm
+/// rewrites every entry with the fields its own version knows: npm 10 drops
+/// `libc` from packages written by npm 11, which reads as a change to each.
+fn restore_untouched(path: &Path, before: &str) -> Result<()> {
+    let written = std::fs::read_to_string(path)?;
+    let mut after: Value = serde_json::from_str(&written)?;
+    let before: Value = serde_json::from_str(before)?;
+    let (Some(old), Some(new)) = (before["packages"].as_object(), after["packages"].as_object_mut()) else { return Ok(()) };
+    let installed = |key: &str| key.rsplit_once("node_modules/").map(|(_, name)| name.to_string());
+    let mut restored = false;
+    for (key, entry) in new {
+        let Some(name) = installed(key) else { continue };
+        let same = |was: &&Value| ["version", "resolved", "integrity", "name"].iter().all(|f| was.get(f) == entry.get(f));
+        // The entry at this place, or the one npm moved here.
+        let moved = || old.iter().filter(|(k, _)| installed(k).as_deref() == Some(&name)).map(|(_, was)| was).find(same);
+        let Some(mut keep) = old.get(key).filter(same).or_else(moved).cloned() else { continue };
+        // How the package is depended on is the new tree's to say.
+        for flag in ["dev", "optional", "devOptional"] {
+            if keep.get(flag) != entry.get(flag) {
+                match (entry.get(flag), keep.as_object_mut()) {
+                    (Some(value), _) => keep[flag] = value.clone(),
+                    (None, Some(fields)) => {
+                        fields.shift_remove(flag);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        if keep != *entry {
+            *entry = keep;
+            restored = true;
+        }
+    }
+    if restored {
+        // As npm writes it: its indent and line ends.
+        let indent: String = written
+            .lines()
+            .find(|l| l.starts_with([' ', '\t']))
+            .map(|l| l.chars().take_while(|c| c.is_whitespace()).collect())
+            .unwrap_or_else(|| "  ".into());
+        let mut buf = Vec::new();
+        let format = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+        serde::Serialize::serialize(&after, &mut serde_json::Serializer::with_formatter(&mut buf, format))?;
+        let mut text = String::from_utf8(buf)? + "\n";
+        if written.contains("\r\n") {
+            text = text.replace('\n', "\r\n");
+        }
+        std::fs::write(path, text)?;
+    }
     Ok(())
 }
 
@@ -513,7 +596,9 @@ async fn apply(root: &Path, file: &str, g: &Group, old: &[String]) -> Result<()>
         }
         "npm" => {
             edit_package_json(&dir.join("package.json"), name, target, line, &["overrides"])?;
+            let before = std::fs::read_to_string(&path)?;
             sh(&dir, "npm", &["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]).await?;
+            restore_untouched(&path, &before)?;
         }
         "yarn" => {
             if line.is_some() {
@@ -1097,6 +1182,24 @@ async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String],
     Ok(Ok((files, accepted)))
 }
 
+fn upgrade_label(g: &Group, file: &str) -> String {
+    format!("`{}` to `{}` in `{file}`", g.package, g.target)
+}
+
+/// One line of the job summary. Anything that looks like an address is left out:
+/// the reasons quote lock files, which can name private hosts.
+fn report_line(repo: &str, upgrade: &str, why: Option<&str>, kept: bool) -> String {
+    static ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let address =
+        ADDRESS.get_or_init(|| regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'`|]*|[^\s"'`|]+@[^\s"'`|:]+:[^\s"'`|]+"#).unwrap());
+    let outcome = match why {
+        None if kept => "made".to_string(),
+        None => "not claimed: a later upgrade undid it".to_string(),
+        Some(why) => address.replace_all(why, "(address)").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect(),
+    };
+    format!("- `{repo}` {upgrade}: {outcome}")
+}
+
 fn commit_message(g: &Group, file: &str) -> String {
     format!("fix(deps): bump {} to {} in {file} ({} {})\n\n{APP_TRAILER}", g.package, g.target, g.ecosystem, g.severity)
 }
@@ -1178,6 +1281,8 @@ async fn publish(
 
     // (group key, line, lockfile) triples that were fixed and committed.
     let mut fixed: Vec<(String, String, String)> = Vec::new();
+    // What became of each upgrade tried; `None` if it was made.
+    let mut results: Vec<Tried> = Vec::new();
     // Releases the pushed commits add to lock files.
     let mut added: BTreeSet<String> = BTreeSet::new();
     let mut slots = 0;
@@ -1211,6 +1316,7 @@ async fn publish(
                     unanswered.insert(format!("- `{}` {} in `{file}`", g.package, g.target));
                 }
                 tracing::warn!("{name}: the change for {} in {file} is left to a person: {e:#}", g.package);
+                results.push((id, upgrade_label(g, file), Some(format!("refused: {e:#}"))));
                 let note = needs_person(file, &format!("{e:#}"));
                 for t in state.group_mut(&g.key) {
                     if t.status == Status::Open && &t.finding.file == file && in_line(&t.finding, &g.line) {
@@ -1235,6 +1341,8 @@ async fn publish(
                     sh(&clean, "git", &["clean", "-qfd"]).await?;
                 }
             }
+            let failed = (!done).then(|| "the upgrade failed; see the log of the fix job".to_string());
+            results.push((id.clone(), upgrade_label(g, file), failed));
             if !done {
                 let why = bundle.why.get(&id).cloned().unwrap_or_else(|| "see the log of the fix job".into());
                 let note = format!("Automatic upgrade to {} failed in `{file}`: {}", g.target, why.chars().take(400).collect::<String>());
@@ -1270,6 +1378,11 @@ async fn publish(
         }
         ok
     });
+    if !repo.private {
+        for (id, upgrade, why) in &results {
+            stats.report.push(report_line(name, upgrade, why.as_deref(), fixed.contains(id)));
+        }
+    }
     // Upgrades the open PR proposes that the fix job did not finish.
     let mut unfinished: BTreeSet<String> = BTreeSet::new();
     for id @ (key, line, file) in bundle.unfinished.iter().filter(|_| existing.is_some()) {
@@ -1297,6 +1410,9 @@ async fn publish(
     // Rebuilt without these, the branch would lose upgrades.
     if let Some(pr) = existing.as_ref().filter(|_| !unanswered.is_empty() || !unfinished.is_empty()) {
         tracing::warn!("{name}: leaving the open fix PR as it is; not every upgrade could be done and checked");
+        if !repo.private {
+            stats.report.push(format!("- `{name}`: the open fix pull request was left as it is; the comment on it says why"));
+        }
         // What was not proposed after all has used no attempt.
         let mut groups_held = BTreeSet::new();
         for (key, line, file) in &fixed {
@@ -2417,6 +2533,11 @@ mod tests {
         let of = |file: &str| state.findings.values().find(|t| t.finding.file == file).unwrap();
         assert_eq!((of("requirements.txt").status, of("requirements.txt").fix_attempts), (Status::Open, 0));
         assert_eq!((of("sub/requirements.txt").status, of("sub/requirements.txt").fix_attempts), (Status::FixProposed, 1));
+        // The job summary says what became of each.
+        let [refused, made] = stats.report.as_slice() else { panic!("{:?}", stats.report) };
+        assert!(refused.starts_with("- `o/r` `p` to `1.0.1` in `requirements.txt`: refused: "), "{refused}");
+        assert!(refused.contains("is pinned with file hashes"), "{refused}");
+        assert_eq!(made, "- `o/r` `p` to `1.0.1` in `sub/requirements.txt`: made");
     }
 
     #[tokio::test]
@@ -3094,5 +3215,77 @@ mod tests {
         let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
         stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
         assert_eq!(git(&remote, &["show", "fix:go.mod"]), both);
+    }
+
+    #[test]
+    fn a_summary_line_holds_no_address() {
+        let why = "refused: entry \"x\": from https://user:pw@npm.secret.example/x.tgz\nand git@git.secret.example:o/x.git";
+        let line = report_line("o/r", "`p`", Some(why), false);
+        assert!(!line.contains("secret") && !line.contains("pw") && !line.contains('\n'), "{line}");
+        assert!(line.contains("refused: entry \"x\": from (address) and (address)"), "{line}");
+        assert_eq!(report_line("o/r", "`p`", None, true), "- `o/r` `p`: made");
+        assert!(report_line("o/r", "`p`", None, false).contains("a later upgrade undid it"));
+    }
+
+    #[test]
+    fn only_what_npm_changed_stays_changed_in_a_lock_file() {
+        let entry = |v: &str, more: Value| {
+            let mut e =
+                json!({"version": v, "resolved": format!("https://registry.npmjs.org/n/-/n-{v}.tgz"), "integrity": format!("sha512-{v}")});
+            for (k, value) in more.as_object().unwrap() {
+                e[k] = value.clone();
+            }
+            e
+        };
+        let libc = json!({"libc": ["glibc"], "license": "MIT"});
+        let before = json!({"name": "a", "lockfileVersion": 3, "packages": {
+            "": {"name": "a"},
+            "node_modules/p": entry("1.0.0", json!({})),
+            "node_modules/native": entry("2.0.0", libc.clone()),
+            "node_modules/x/node_modules/moved": entry("3.0.0", libc.clone()),
+            "node_modules/tool": entry("4.0.0", json!({"dev": true, "libc": ["musl"]})),
+        }});
+        // What npm 10 writes: no `libc` anywhere, one entry hoisted, one no longer dev-only.
+        let after = json!({"name": "a", "lockfileVersion": 3, "packages": {
+            "": {"name": "a"},
+            "node_modules/p": entry("1.0.1", json!({})),
+            "node_modules/native": entry("2.0.0", json!({"license": "MIT"})),
+            "node_modules/moved": entry("3.0.0", json!({"license": "MIT"})),
+            "node_modules/tool": entry("4.0.0", json!({})),
+        }});
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package-lock.json");
+        let as_npm = |v: &Value| serde_json::to_string_pretty(v).unwrap().replace('\n', "\r\n") + "\r\n";
+        std::fs::write(&path, as_npm(&after)).unwrap();
+        restore_untouched(&path, &as_npm(&before)).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let mut expected = after.clone();
+        expected["packages"]["node_modules/native"] = before["packages"]["node_modules/native"].clone();
+        expected["packages"]["node_modules/moved"] = before["packages"]["node_modules/x/node_modules/moved"].clone();
+        expected["packages"]["node_modules/tool"] = json!(entry("4.0.0", json!({"libc": ["musl"]})));
+        assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), expected);
+        assert!(written.ends_with("}\r\n") && written.matches('\n').count() == written.matches("\r\n").count());
+        // Nothing to restore: the file is left as npm wrote it.
+        std::fs::write(&path, "{\"packages\":{}}").unwrap();
+        restore_untouched(&path, &as_npm(&before)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"packages\":{}}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_cut_off_takes_what_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = sh(dir.path(), "sh", &["-c", "sleep 30 & echo $! > child; wait"]);
+        assert!(tokio::time::timeout(Duration::from_secs(2), run).await.is_err());
+        let child: i32 = std::fs::read_to_string(dir.path().join("child")).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process is there.
+        let alive = || unsafe { libc::kill(child, 0) } == 0;
+        for _ in 0..50 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the command's own child outlived it");
     }
 }

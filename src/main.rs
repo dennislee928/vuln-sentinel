@@ -24,7 +24,7 @@ use feeds::{Collection, FeedCtx};
 use github::GitHub;
 use state::State;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(version, about = "Daily vulnerability intel → exposure scan → tickets → auto-fix → archive")]
@@ -431,6 +431,9 @@ impl App {
         let cfg = self.fix_cfg();
         let st = fix::run_stage(&self.gh, &mut self.state, &repos, &cfg, stage).await?;
         tracing::info!("fix: {st:?}");
+        if !self.opts.dry_run && !matches!(stage, fix::Stage::Build(_)) {
+            summary("Fix results", &st.report);
+        }
         // The push job keeps the state; what a fix job changed is thrown away.
         if !matches!(stage, fix::Stage::Build(_)) {
             self.save_state()?;
@@ -530,6 +533,21 @@ impl App {
             self.write_report(&d)?;
         }
         Ok(())
+    }
+}
+
+/// Add a section to the job summary when running inside GitHub Actions.
+fn summary(title: &str, lines: &[String]) {
+    if let Ok(p) = std::env::var("GITHUB_STEP_SUMMARY") {
+        append_summary(Path::new(&p), title, lines);
+    }
+}
+
+fn append_summary(path: &Path, title: &str, lines: &[String]) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let body = if lines.is_empty() { "- no upgrade was tried".to_string() } else { lines.join("\n") };
+        let _ = writeln!(f, "### {title}\n\n{body}\n");
     }
 }
 
@@ -857,5 +875,15 @@ mod cli_tests {
             assert!(!Cli::try_parse_from(["vuln-sentinel", mode, "--merge-without-checks"]).unwrap().opts.auto_merge);
             assert!(Cli::try_parse_from(["vuln-sentinel", mode, "--auto-merge", "true"]).unwrap().opts.auto_merge);
         }
+    }
+
+    #[test]
+    fn the_job_summary_gets_the_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary");
+        append_summary(&path, "Fix results", &["- a".into(), "- b".into()]);
+        append_summary(&path, "Fix results", &[]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "### Fix results\n\n- a\n- b\n\n### Fix results\n\n- no upgrade was tried\n\n");
     }
 }
