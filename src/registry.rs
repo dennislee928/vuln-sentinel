@@ -4,6 +4,7 @@
 //! version, and the upgraded package must require it, directly or through other
 //! added releases.
 use crate::github::GitHub;
+use crate::model::compat_line;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -75,7 +76,10 @@ pub async fn check_added(gh: &GitHub, path: &str, before: &str, after: &str, pac
     // From the upgraded package, through what the registry says each one asks for.
     let mut reached = BTreeSet::new();
     let mut queue = Vec::new();
-    for key in new.keys().filter(|(n, v)| n == package && order(v, target) != Ordering::Less) {
+    // Only the upgraded release itself starts the walk, not another major of it.
+    let ecosystem = if cargo { "crates.io" } else { "npm" };
+    let upgraded = |v: &str| order(v, target) != Ordering::Less && compat_line(ecosystem, v) == compat_line(ecosystem, target);
+    for key in new.keys().filter(|(n, v)| n == package && upgraded(v)) {
         reached.insert(key);
         let asks = match wanted.get(key) {
             Some(asks) => asks.clone(),
@@ -561,5 +565,18 @@ mod tests {
         // Cargo: a bare version is a caret range, and comparators are comma-separated.
         assert!(satisfies("1.9.0", "1.2.3", true) && !satisfies("2.0.0", "1.2.3", true) && !satisfies("0.3.0", "0.2", true));
         assert!(satisfies("1.5.0", ">=1.2, <2", true) && satisfies("1.2.7", "=1.2", true) && satisfies("1.9.0", "1.*", true));
+    }
+
+    #[tokio::test]
+    async fn another_major_of_the_upgraded_package_does_not_start_the_walk() {
+        let mut with_next = docs(json!({}));
+        with_next.push(("/p/2.0.0", published("p", "2.0.0", json!({}))));
+        let add = |after: &mut Vec<(String, Value)>| {
+            let mut next = locked("p", "2.0.0");
+            next.0 = "node_modules/q/node_modules/p".into();
+            after.push(next);
+        };
+        let why = refusal(with_next, add).await;
+        assert!(why.contains("p 2.0.0 is added, but p 1.0.1 does not require it"), "{why}");
     }
 }
