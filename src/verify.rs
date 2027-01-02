@@ -269,7 +269,7 @@ fn npm_entry(key: &str, entry: &Value, base: &Map<String, Value>) -> Result<()> 
             let (a, b) = (kept(object(was)?), kept(fields));
             let changed: BTreeSet<&String> = a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).collect();
             ensure!(changed.is_empty(), "only its version, address and integrity may change, not {changed:?}");
-            ensure!(npm_registry(was, name) == Some(registry), "{name} would come from another registry: {registry}");
+            ensure!(npm_registry(was, name) == Some(registry), "{name} would come from another registry");
         }
         None => {
             // A copy that only moved is the base file's own package.
@@ -291,9 +291,9 @@ fn npm_entry(key: &str, entry: &Value, base: &Map<String, Value>) -> Result<()> 
             if same_version.is_none() {
                 ensure!(
                     copies.iter().all(|c| npm_registry(c, name) == Some(NPM_REGISTRY)),
-                    "{name} came from another registry and would move to {registry}"
+                    "{name} came from another registry and would move to a different one"
                 );
-                ensure!(registry == NPM_REGISTRY, "a new package must come from {NPM_REGISTRY}, not {registry}");
+                ensure!(registry == NPM_REGISTRY, "a new package must come from {NPM_REGISTRY}");
             }
         }
     }
@@ -303,7 +303,10 @@ fn npm_entry(key: &str, entry: &Value, base: &Map<String, Value>) -> Result<()> 
             let old_spec = was.and_then(|w| w.get(section)).and_then(|s| s.get(dep));
             let plain = |v: &Value| v.as_str().is_some_and(version_range);
             // An alias or address stays exactly as it was; anything else is a version.
-            ensure!(old_spec == Some(spec) || (plain(spec) && old_spec.is_none_or(plain)), "dependency {dep} would point at {spec}");
+            ensure!(
+                old_spec == Some(spec) || (plain(spec) && old_spec.is_none_or(plain)),
+                "dependency {dep} would point at something other than a version"
+            );
         }
     }
     Ok(())
@@ -350,7 +353,7 @@ fn cargo_lock(before: &str, after: &str) -> Result<()> {
             let sourced = parts.len() < 3 || (parts.len() == 3 && old.iter().any(|o| parts[2] == format!("({})", text(o, "source"))));
             ensure!(
                 sourced && present.contains(&(parts[0], parts.get(1).copied().unwrap_or(""))),
-                "{}: dependency {dep} names no package of the file",
+                "{}: a dependency names no package of the file",
                 context()
             );
         }
@@ -363,7 +366,7 @@ fn cargo_lock(before: &str, after: &str) -> Result<()> {
             None => {
                 let sources: BTreeSet<&str> = old.iter().filter(|o| text(o, "name") == name).map(|o| text(o, "source")).collect();
                 let registry = if sources.is_empty() { CRATES_IO.contains(&source.as_str()) } else { sources.contains(source.as_str()) };
-                ensure!(registry, "{}: it would come from {source:?}", context());
+                ensure!(registry, "{}: it would come from another source", context());
                 ensure!(matches(r"^[0-9a-f]{64}$", text(p, "checksum")), "{}: no checksum", context());
             }
         }
@@ -785,5 +788,36 @@ mod tests {
                 ("github.com/a/p v1.0.1", "github.com/a/../p v1.0.1"),
             ],
         );
+    }
+
+    #[test]
+    fn a_refusal_names_no_private_address() {
+        let private = "https://npm.secret.example";
+        let at = |registry: &str, version: &str| json!({"version": version, "resolved": format!("{registry}/p/-/p-{version}.tgz"), "integrity": "sha512-a"});
+        let base = |registry: &str| Map::from_iter([("node_modules/p".to_string(), at(registry, "1.0.0"))]);
+        let mut spec = at(NPM_REGISTRY, "1.0.1");
+        spec["dependencies"] = json!({"q": format!("git+{private}/q.git")});
+        for (key, entry, before) in [
+            // Moved between registries, both ways.
+            ("node_modules/p", at(NPM_REGISTRY, "1.0.1"), private),
+            ("node_modules/p", at(private, "1.0.1"), NPM_REGISTRY),
+            ("node_modules/q/node_modules/p", at(NPM_REGISTRY, "1.0.1"), private),
+            ("node_modules/q/node_modules/p", at(private, "1.0.1"), NPM_REGISTRY),
+            ("node_modules/p", spec, NPM_REGISTRY),
+            ("node_modules/q/node_modules/p", at("https://other.secret.example", "1.0.1"), private),
+        ] {
+            let why = format!("{:#}", npm_entry(key, &entry, &base(before)).expect_err("accepted"));
+            assert!(!why.contains("secret"), "{why}");
+        }
+        let lock = |version: &str, source: &str| {
+            format!("version = 3\n[[package]]\nname = \"p\"\nversion = \"{version}\"\nsource = \"{source}\"\nchecksum = \"{HASH}\"\n")
+        };
+        let why = cargo_lock(&lock("1.0.0", CRATES_IO[0]), &lock("1.0.1", "registry+https://cargo.secret.example/index"));
+        let why = format!("{:#}", why.expect_err("accepted"));
+        assert!(!why.contains("secret"), "{why}");
+        // A dependency written with its source, which the file did not have.
+        let after = lock("1.0.1", CRATES_IO[0]) + "dependencies = [\"q 1.0.0 (registry+https://cargo.secret.example/index)\"]\n";
+        let why = format!("{:#}", cargo_lock(&lock("1.0.0", CRATES_IO[0]), &after).expect_err("accepted"));
+        assert!(why.contains("names no package") && !why.contains("secret"), "{why}");
     }
 }

@@ -133,7 +133,14 @@ pub fn archivable(state: &State) -> Vec<String> {
     state
         .days
         .iter()
-        .filter(|(d, day)| !day.archived && day.repos_scanned > 0 && state.for_day(d).all(|t| t.status == Status::Resolved && !unclosed(t)))
+        // An archived day is archived again for what it left behind: a finding
+        // with an unclosable issue that returned, or whose issue was closed later.
+        .filter(|(d, day)| {
+            let kept = |t: &crate::state::Tracked| t.issue.as_ref().is_some_and(|i| i.unclosable);
+            day.repos_scanned > 0
+                && state.for_day(d).all(|t| t.status == Status::Resolved && !unclosed(t))
+                && (!day.archived || state.for_day(d).any(|t| !kept(t)))
+        })
         .map(|(d, _)| d.clone())
         .collect()
 }
@@ -233,5 +240,51 @@ mod tests {
         let all: Vec<serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(arc.join("2026-10-28/findings.json")).unwrap()).unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn what_an_archived_day_kept_is_archived_once_it_can_be() {
+        let now = Utc::now();
+        let scanned: HashSet<String> = ["me/a".to_string()].into();
+        let d = tempfile::tempdir().unwrap();
+        let (rep, arc) = (d.path().join("reports"), d.path().join("archive"));
+        // Resolved, but its issue cannot be closed: the day is archived, the finding kept.
+        let kept = || {
+            let mut s = State::default();
+            s.reconcile(&[f("x")], &scanned, "2026-10-28", now);
+            s.days.entry("2026-10-28".into()).or_default().repos_scanned = 1;
+            s.reconcile(&[], &scanned, "2026-10-29", now);
+            s.findings.values_mut().next().unwrap().issue = Some(crate::state::IssueRef {
+                repo: "me/a".into(),
+                number: 7,
+                url: String::new(),
+                body_hash: 0,
+                open: true,
+                comment_due: false,
+                unclosable: true,
+                closes: 0,
+            });
+            archive_day(&mut s, "2026-10-28", &rep, &arc, now).unwrap();
+            assert!(s.findings.len() == 1 && archivable(&s).is_empty());
+            s
+        };
+        fn closed(s: &mut State) {
+            let issue = s.findings.values_mut().next().unwrap().issue.as_mut().unwrap();
+            (issue.open, issue.unclosable) = (false, false);
+        }
+        // Its repository takes issues again, and the issue is closed.
+        let mut closed_later = kept();
+        closed(&mut closed_later);
+        // The flaw returns, and is fixed again.
+        let mut returned = kept();
+        returned.reconcile(&[f("x")], &scanned, "2026-10-30", now);
+        assert!(archivable(&returned).is_empty());
+        returned.reconcile(&[], &scanned, "2026-10-31", now);
+        closed(&mut returned);
+        for mut s in [closed_later, returned] {
+            assert_eq!(archivable(&s), ["2026-10-28"]);
+            archive_day(&mut s, "2026-10-28", &rep, &arc, now).unwrap();
+            assert!(s.findings.is_empty() && archivable(&s).is_empty());
+        }
     }
 }

@@ -196,7 +196,7 @@ fn listed(issue: &Value) -> impl Iterator<Item = &str> {
 
 /// Post `body` on an issue unless it is there already: a comment GitHub took,
 /// and then failed to confirm, is not posted twice.
-async fn comment_once(gh: &GitHub, issue: &str, body: &str) -> Result<()> {
+pub(crate) async fn comment_once(gh: &GitHub, issue: &str, body: &str) -> Result<()> {
     let path = format!("{issue}/comments");
     let there = gh.paginate(&format!("{path}?per_page=100"), None, 10).await?;
     if !there.iter().any(|c| c["body"] == body) {
@@ -307,7 +307,9 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
                         open: i["state"] == "open",
                         comment_due: false,
                         unclosable: false,
-                        closes: 0,
+                        // It may carry closing comments from an earlier life, so
+                        // count from a number that repeats none of their markers.
+                        closes: chrono::Utc::now().timestamp() as u32,
                     })
                 } else if stats.created >= cfg.max_new {
                     stats.deferred += 1;
@@ -1063,5 +1065,32 @@ mod tests {
         let body = issue_body("me/a|npm|undici", &items, &cfg);
         assert!(body.starts_with("<!-- vuln-sentinel:me/a|npm|undici -->"));
         assert!(body.contains("x \\| y") && body.contains("me/ops/blob/main/reports/2026-10-28.md"));
+    }
+
+    #[tokio::test]
+    async fn an_adopted_issue_gets_its_closing_comment_again() {
+        use crate::github::tests::{json_response, mock_with};
+        let mut state = State::default();
+        let open = t("a", "HIGH", Some("1.0.1"), Status::Open);
+        let group = open.group();
+        state.findings.insert("k".into(), open);
+        // Closed and commented on in an earlier life of the package.
+        let old = "✅ No longer detected on the default branch — closing. (vuln-sentinel)\n<!-- vuln-sentinel-closed:1 -->";
+        let listed = json!([{"number": 4, "state": "closed", "state_reason": "completed", "body": marker(&group)}]).to_string();
+        let (gh, finish) = mock_with(move |request| {
+            if request.starts_with("GET /repos/me/a/issues?") {
+                json_response(&listed, "")
+            } else if request.starts_with("GET /repos/me/a/issues/4/comments?") {
+                json_response(&json!([{"body": old}]).to_string(), "")
+            } else {
+                json_response("{}", "")
+            }
+        });
+        let repos = HashSet::from(["me/a".to_string()]);
+        sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+        state.findings.get_mut("k").unwrap().status = Status::Resolved;
+        sync(&gh, &mut state, &repos, &plain_cfg(None)).await.unwrap();
+        let requests = finish();
+        assert_eq!(requests.iter().filter(|r| r.starts_with("POST /repos/me/a/issues/4/comments ")).count(), 1, "{requests:?}");
     }
 }

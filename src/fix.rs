@@ -23,7 +23,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
+/// Well inside the 30 minutes of the build job, which also compiles this tool.
+/// The fixers of the rollout targets take under a minute.
+pub const BUILD_BUDGET: Duration = Duration::from_secs(20 * 60);
+
 pub struct FixCfg {
+    /// How long `fix-build` may spend on one repository.
+    pub build_budget: Duration,
     pub dry_run: bool,
     /// Merge fix PRs once every reviewer approved and CI passes.
     pub auto_merge: bool,
@@ -467,6 +473,10 @@ async fn apply_step(clean: &Path, step: &Step) -> Result<()> {
 thread_local! {
     /// Lets a test act as a hostile fixer on the clone the fixers ran in.
     static AFTER_FIXERS: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Lets a test make the fixers of some packages take long.
+    static SLOW: std::cell::Cell<Option<&'static [(&'static str, u64)]>> = const { std::cell::Cell::new(None) };
+    /// What such a fixer has written to its file by the time it is stopped.
+    static HALFWAY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Command lines that move `name` to `target` without leaving its major, tried
@@ -919,7 +929,7 @@ async fn fix_repo(
         let n = legacy["number"].as_u64().context("fix PR has no number")?;
         tracing::warn!("fix {name}: closing #{n} by {} on {}; replacing with a Bot-authored PR", legacy["user"]["login"], cfg.branch);
         let note = "Superseded: vuln-sentinel now opens fix PRs as its GitHub App so a human can review and approve them. A Bot-authored PR replaces this one.";
-        gh.post(&format!("/repos/{name}/issues/{n}/comments"), &json!({"body": note})).await?;
+        crate::ticket::comment_once(gh, &format!("/repos/{name}/issues/{n}"), note).await?;
         gh.patch(&format!("/repos/{name}/pulls/{n}"), &json!({"state": "closed"})).await?;
     }
     // Server-side auto-merge would not wait for the required reviewers.
@@ -952,7 +962,18 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
     sh(&dir, "git", &["config", "user.name", author]).await?;
     sh(&dir, "git", &["config", "user.email", email]).await?;
     let mut bundle = Bundle { base_sha: sh(&dir, "git", &["rev-parse", "HEAD"]).await?.trim().to_string(), ..Default::default() };
+    // A fixer that hangs must not cost the job its bundle: `fix-build` stops in
+    // time, and what finished is handed over.
+    let deadline = tokio::time::Instant::now() + cfg.build_budget;
+    // Listed before any fixer runs: one that is stopped leaves the clone half changed.
+    let planned: Vec<(String, String, String)> = groups
+        .iter()
+        .flat_map(|g| g.files.keys().map(move |file| (g, file)))
+        .filter(|(g, file)| below_target(&dir, file, g))
+        .map(|(g, file)| (g.key.clone(), g.line.clone(), file.clone()))
+        .collect();
     let mut slots = 0;
+    let mut cut_off = false;
     'groups: for g in groups {
         if narrow && slots == cfg.max_groups_per_repo {
             break;
@@ -972,57 +993,48 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
                 takes_slot = true;
                 continue;
             }
-            let before = lines_in(&dir, file, g);
-            let mut res = apply(&dir, file, g, old).await;
-            if res.is_ok() && !same_lines(&before, &lines_in(&dir, file, g)) {
-                res = Err(anyhow::anyhow!("the package manager changed which major versions of {} are installed", g.package));
-            }
-            let ok = !still_vulnerable(&dir, file, g, old);
-            let changed = !sh(&dir, "git", &["status", "--porcelain"]).await?.trim().is_empty();
-            // The branch is rebuilt from the default branch, so we never continue a PR's branch.
-            let mut why = None;
-            if outcome(res.is_ok(), ok, changed, false) == Outcome::Commit {
-                sh(&dir, "git", &["add", "-A"]).await?;
-                sh(&dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
-                match carry(&dir).await {
-                    Ok(files) => {
-                        let step = Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files };
-                        // The next upgrade starts from what the push job will
-                        // accept: a change it refuses is handed over, not kept.
-                        if narrow {
-                            sh(&dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
-                            if accept_step(gh, &dir, &step, g, file, old).await.is_ok() {
-                                apply_step(&dir, &step).await?;
-                                sh(&dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
-                                takes_slot = true;
-                            }
-                        }
-                        if !bundle.has_room(&step.files) {
-                            tracing::warn!("{name}: the bundle is full; the other upgrades wait");
-                            break 'groups;
-                        }
-                        bundle.steps.push(step);
-                    }
-                    Err(e) => {
-                        why = Some(format!("{e:#}"));
-                        sh(&dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
-                    }
+            let started = tokio::time::Instant::now();
+            let run = upgrade(gh, &dir, g, file, old, narrow);
+            let done = if narrow { tokio::time::timeout_at(deadline, run).await } else { Ok(run.await) };
+            let Ok(done) = done else {
+                tracing::warn!("{name}: out of time at {} in {file}; the other upgrades wait", g.package);
+                // One that had most of the time to itself would never finish, and
+                // would hold up what follows every day: it counts as failed.
+                if started.elapsed() * 2 >= cfg.build_budget {
+                    tracing::warn!("{name}: {} in {file} did not finish in time and counts as failed", g.package);
+                    bundle.steps.push(Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files: Vec::new() });
                 }
-            } else {
-                why = Some(match res {
-                    Err(e) => format!("{e:#}"),
-                    Ok(()) => "the upgrade did not remove the vulnerable version (version constraint conflict)".into(),
-                });
-                sh(&dir, "git", &["reset", "-q", "--hard"]).await?;
-                sh(&dir, "git", &["clean", "-qfd"]).await?;
-            }
-            if let Some(why) = why {
-                bundle.why.insert(id, why);
-                bundle.steps.push(Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files: Vec::new() });
-                takes_slot = true;
+                bundle.unfinished.push(id);
+                cut_off = true;
+                break 'groups;
+            };
+            match done? {
+                Ok((files, accepted)) => {
+                    takes_slot |= accepted;
+                    if !bundle.has_room(&files) {
+                        tracing::warn!("{name}: the bundle is full; the other upgrades wait");
+                        cut_off = true;
+                        break 'groups;
+                    }
+                    bundle.steps.push(Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files });
+                }
+                Err(why) => {
+                    bundle.why.insert(id, why);
+                    bundle.steps.push(Step { key: g.key.clone(), line: g.line.clone(), file: file.clone(), files: Vec::new() });
+                    takes_slot = true;
+                }
             }
         }
         slots += usize::from(takes_slot);
+    }
+    // What the push job must not take for "no longer needed".
+    if cut_off {
+        for id in planned {
+            let handed = bundle.steps.iter().any(|s| (&s.key, &s.line, &s.file) == (&id.0, &id.1, &id.2));
+            if !handed && !bundle.unfinished.contains(&id) {
+                bundle.unfinished.push(id);
+            }
+        }
     }
     #[cfg(test)]
     if let Some(act) = AFTER_FIXERS.get() {
@@ -1030,6 +1042,59 @@ async fn build(gh: &GitHub, repo: &Repo, groups: &[Group], cfg: &FixCfg, narrow:
     }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(bundle)
+}
+
+/// The files one upgrade changes, and whether the push job would accept them,
+/// or why it failed. The clone keeps only an accepted change when `narrow`.
+type Upgraded = std::result::Result<(Vec<(String, Option<Vec<u8>>)>, bool), String>;
+
+async fn upgrade(gh: &GitHub, dir: &Path, g: &Group, file: &str, old: &[String], narrow: bool) -> Result<Upgraded> {
+    #[cfg(test)]
+    if let Some((_, time)) = SLOW.get().into_iter().flatten().find(|(p, _)| *p == g.package) {
+        if let Some(content) = HALFWAY.get() {
+            std::fs::write(dir.join(file), content)?;
+        }
+        tokio::time::sleep(Duration::from_secs(*time)).await;
+    }
+    let before = lines_in(dir, file, g);
+    let mut res = apply(dir, file, g, old).await;
+    if res.is_ok() && !same_lines(&before, &lines_in(dir, file, g)) {
+        res = Err(anyhow::anyhow!("the package manager changed which major versions of {} are installed", g.package));
+    }
+    let ok = !still_vulnerable(dir, file, g, old);
+    let changed = !sh(dir, "git", &["status", "--porcelain"]).await?.trim().is_empty();
+    // The branch is rebuilt from the default branch, so we never continue a PR's branch.
+    if outcome(res.is_ok(), ok, changed, false) != Outcome::Commit {
+        let why = match res {
+            Err(e) => format!("{e:#}"),
+            Ok(()) => "the upgrade did not remove the vulnerable version (version constraint conflict)".into(),
+        };
+        sh(dir, "git", &["reset", "-q", "--hard"]).await?;
+        sh(dir, "git", &["clean", "-qfd"]).await?;
+        return Ok(Err(why));
+    }
+    sh(dir, "git", &["add", "-A"]).await?;
+    sh(dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
+    let files = match carry(dir).await {
+        Ok(files) => files,
+        Err(e) => {
+            sh(dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
+            return Ok(Err(format!("{e:#}")));
+        }
+    };
+    let mut accepted = false;
+    // The next upgrade starts from what the push job will accept: a change it
+    // refuses is handed over, not kept.
+    if narrow {
+        sh(dir, "git", &["reset", "-q", "--hard", "HEAD~1"]).await?;
+        let step = Step { key: g.key.clone(), line: g.line.clone(), file: file.to_string(), files: files.clone() };
+        if accept_step(gh, dir, &step, g, file, old).await.is_ok() {
+            apply_step(dir, &step).await?;
+            sh(dir, "git", &["commit", "-q", "-m", &commit_message(g, file)]).await?;
+            accepted = true;
+        }
+    }
+    Ok(Ok((files, accepted)))
 }
 
 fn commit_message(g: &Group, file: &str) -> String {
@@ -1115,7 +1180,9 @@ async fn publish(
     let mut fixed: Vec<(String, String, String)> = Vec::new();
     // Releases the pushed commits add to lock files.
     let mut added: BTreeSet<String> = BTreeSet::new();
-    let (mut slots, mut unreachable) = (0, false);
+    let mut slots = 0;
+    // Upgrades nothing could be asked about, and so not checked.
+    let mut unanswered: BTreeSet<String> = BTreeSet::new();
     for g in &groups {
         if split && slots == cfg.max_groups_per_repo {
             break;
@@ -1140,7 +1207,9 @@ async fn publish(
                 None => Ok(Vec::new()),
             };
             if let Err(e) = &checked {
-                unreachable |= e.downcast_ref::<registry::Unreachable>().is_some();
+                if e.downcast_ref::<registry::Unreachable>().is_some() {
+                    unanswered.insert(format!("- `{}` {} in `{file}`", g.package, g.target));
+                }
                 tracing::warn!("{name}: the change for {} in {file} is left to a person: {e:#}", g.package);
                 let note = needs_person(file, &format!("{e:#}"));
                 for t in state.group_mut(&g.key) {
@@ -1201,9 +1270,33 @@ async fn publish(
         }
         ok
     });
-    // Rebuilt without what could not be checked, the branch would lose upgrades.
-    if unreachable && existing.is_some() {
-        tracing::warn!("{name}: leaving the open fix PR as it is until the registry answers");
+    // Upgrades the open PR proposes that the fix job did not finish.
+    let mut unfinished: BTreeSet<String> = BTreeSet::new();
+    for id @ (key, line, file) in bundle.unfinished.iter().filter(|_| existing.is_some()) {
+        let Some(g) = groups.iter().find(|g| &g.key == key && &g.line == line) else { continue };
+        // Nor is one that a handed-over step lifted along the way.
+        if fixed.contains(id) || !below_target(&clean, file, g) {
+            continue;
+        }
+        // An empty step: it had the time to finish, and counts as failed.
+        let failed = bundle.steps.iter().any(|s| (&s.key, &s.line, &s.file) == (key, line, file) && s.files.is_empty());
+        for t in state.group_mut(key) {
+            if t.status != Status::FixProposed || &t.finding.file != file || !in_line(&t.finding, line) {
+                continue;
+            }
+            t.fix_attempts += u32::from(failed);
+            if failed && t.fix_attempts >= cfg.max_attempts {
+                // It would hold the PR for good: it leaves it, for a person.
+                (t.status, t.pr) = (Status::Open, None);
+                t.note = Some(needs_person(file, "its upgrade does not finish in time"));
+            } else {
+                unfinished.insert(format!("- `{}` {} in `{file}`", g.package, g.target));
+            }
+        }
+    }
+    // Rebuilt without these, the branch would lose upgrades.
+    if let Some(pr) = existing.as_ref().filter(|_| !unanswered.is_empty() || !unfinished.is_empty()) {
+        tracing::warn!("{name}: leaving the open fix PR as it is; not every upgrade could be done and checked");
         // What was not proposed after all has used no attempt.
         let mut groups_held = BTreeSet::new();
         for (key, line, file) in &fixed {
@@ -1215,6 +1308,22 @@ async fn publish(
             }
         }
         stats.groups_fixed -= groups_held.len();
+        // The run succeeds, so say it where a person looks. Once per head and list.
+        let n = pr["number"].as_u64().context("fix PR has no number")?;
+        let mut note =
+            format!("⚠️ vuln-sentinel has not rebuilt this pull request (head {}).", pr["head"]["sha"].as_str().unwrap_or_default());
+        for (why, list) in [
+            ("The package registry did not answer for these upgrades, so they cannot be checked", unanswered),
+            ("The fixers stopped before these upgrades were done", unfinished),
+        ] {
+            if !list.is_empty() {
+                note.push_str(&format!("\n\n{why}:\n{}", list.into_iter().collect::<Vec<_>>().join("\n")));
+            }
+        }
+        note.push_str("\n\nIt is rebuilt once they can be done. If this stays, a person has to look.");
+        if let Err(e) = crate::ticket::comment_once(gh, &format!("/repos/{name}/issues/{n}"), &note).await {
+            tracing::warn!("{name}: cannot comment on #{n}: {e:#}");
+        }
         return Ok(());
     }
     if fixed.is_empty() {
@@ -1225,7 +1334,7 @@ async fn publish(
             tracing::info!("{name}: rebuilt fix branch is empty; closing #{n}");
             let note = "Closing: rebuilt from the default branch, none of these upgrades are still needed or could be re-applied. \
                         vuln-sentinel's verify scan closes the issues that are resolved; a new Bot PR opens for anything still vulnerable.";
-            gh.post(&format!("/repos/{name}/issues/{n}/comments"), &json!({"body": note})).await?;
+            crate::ticket::comment_once(gh, &format!("/repos/{name}/issues/{n}"), note).await?;
             gh.patch(&format!("/repos/{name}/pulls/{n}"), &json!({"state": "closed"})).await?;
             for t in state.findings.values_mut() {
                 if &t.finding.repo == name && t.status == Status::FixProposed {
@@ -1630,6 +1739,7 @@ mod tests {
             branch: "fix".into(),
             bot_authored_only: false,
             close_legacy_prs: false,
+            build_budget: BUILD_BUDGET,
         };
         let queued = r#"{"state":"open","merged":false,"node_id":"PR_1","auto_merge":{"enabled_by":{}}}"#;
         let (gh, finish) = mock(vec![json_response(queued, ""), json_response(r#"{"data":{}}"#, "")]);
@@ -1790,6 +1900,7 @@ mod tests {
             branch: "fix".into(),
             bot_authored_only: false,
             close_legacy_prs: false,
+            build_budget: BUILD_BUDGET,
         }
     }
 
@@ -2399,6 +2510,7 @@ mod tests {
                 files: vec![("Cargo.lock".into(), Some(after.into()))],
             }],
             why: BTreeMap::new(),
+            unfinished: Vec::new(),
         };
         let handed = root.join("handed");
         bundle.write(&handed, "o/r").unwrap();
@@ -2422,10 +2534,11 @@ mod tests {
         let (remote, _) = seeded(root.path(), &[("Cargo.lock", &cargo_p("1.0.0"))]);
         let handed = handed_cargo(root.path(), &remote, &cargo_p("1.0.1"));
         let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
-        for replies in [vec![json_response("[]", "")], vec![json_response(open_pr, "")]] {
+        // With a PR open, a comment is tried on it; that it cannot be posted fails nothing.
+        for (replies, asked) in [(vec![json_response("[]", "")], 1), (vec![json_response(open_pr, "")], 2)] {
             let mut state = open_cargo();
             let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&handed), replies).await;
-            assert_eq!((stats.errors, requests.len()), (0, 1), "{requests:?}");
+            assert_eq!((stats.errors, requests.len()), (0, asked), "{requests:?}");
             assert!(git(&remote, &["branch", "--list", "fix"]).is_empty(), "pushed");
             let t = state.findings.values().next().unwrap();
             assert_eq!((t.status, t.fix_attempts), (Status::Open, 0));
@@ -2446,8 +2559,14 @@ mod tests {
         bundle.steps.push(Step { key: "o/r|PyPI|q".into(), line: "1".into(), file: "requirements.txt".into(), files });
         bundle.write(&handed, "o/r").unwrap();
         let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
-        let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
-        assert_eq!((stats.groups_fixed, stats.groups_failed, requests.len()), (0, 0, 1));
+        let replies = vec![json_response(open_pr, ""), json_response("[]", ""), json_response("{}", "")];
+        let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&handed), replies).await;
+        assert_eq!((stats.errors, stats.groups_fixed, stats.groups_failed), (0, 0, 0));
+        // Nothing is pushed or edited; the open PR says why.
+        assert!(requests.len() == 3 && requests[2].starts_with("POST /repos/o/r/issues/5/comments "), "{requests:?}");
+        let note = posted(&requests[2]);
+        assert!(note.contains("has not rebuilt this pull request (head h)") && note.contains("- `p` 1.0.1 in `Cargo.lock`"), "{note}");
+        assert!(!note.contains("127.0.0.1"), "{note}");
         assert!(state.findings.values().all(|t| t.fix_attempts == 0 && t.status == Status::Open), "{state:?}");
     }
 
@@ -2502,6 +2621,7 @@ mod tests {
                 files: vec![("Cargo.lock".into(), Some(lock(&["1.0.1", "2.0.0"]).into_bytes()))],
             }],
             why: BTreeMap::new(),
+            unfinished: Vec::new(),
         };
         let handed = root.path().join("handed");
         bundle.write(&handed, "o/r").unwrap();
@@ -2656,6 +2776,7 @@ mod tests {
             branch: "fix".into(),
             bot_authored_only: true,
             close_legacy_prs: false,
+            build_budget: BUILD_BUDGET,
         };
         assert!(assign_review(&gh, "o/r", &pr, "abc", &cfg).await.is_err());
         assert!(finish().is_empty());
@@ -2713,17 +2834,26 @@ mod tests {
     async fn a_persons_fix_pr_is_left_alone_unless_asked() {
         let dir = tempfile::tempdir().unwrap();
         let theirs = r#"[{"number":9,"user":{"login":"dennislee928","type":"User"}}]"#;
-        for (close, writes) in [(false, 0), (true, 2)] {
+        let mut note = String::new();
+        // The last case: the note is there already, and only the PR is closed.
+        for (close, writes, noted) in [(false, 0, false), (true, 2, false), (true, 1, true)] {
             let mut state = State::default();
             state.findings.insert("a".into(), tracked("o/a", Status::Open, 0));
             let cfg = FixCfg { bot_authored_only: true, close_legacy_prs: close, workdir: dir.path().into(), ..cfg(false, &["x"]) };
             let mut replies = vec![json_response(GATE, ""), json_response(theirs, "")];
+            if close {
+                let there = if noted { json!([{"body": note}]).to_string() } else { "[]".into() };
+                replies.push(json_response(&there, ""));
+            }
             replies.extend(std::iter::repeat_n(json_response("{}", ""), writes));
             let (mut gh, finish) = mock(replies);
             gh.git = Some(format!("file://{}/none", dir.path().display()));
             run(&gh, &mut state, &[gated_repo("o/a")].into(), &cfg).await.unwrap();
             let requests = finish();
             assert_eq!(requests.iter().filter(|r| !r.starts_with("GET ")).count(), writes, "{requests:?}");
+            if let Some(post) = requests.iter().find(|r| r.starts_with("POST ")) {
+                note = posted(post);
+            }
         }
     }
 
@@ -2831,5 +2961,138 @@ mod tests {
         assert_eq!((before.as_str(), after.as_str()), ("1.21", "1.26.0"));
         assert_eq!(cmp_versions(&after, &before), Ordering::Greater);
         assert_eq!(go_directive("module x\n"), None);
+    }
+
+    /// The comment a request posts.
+    fn posted(request: &str) -> String {
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        body["body"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_note_on_an_emptied_fix_pr_is_posted_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("requirements.txt", "p==1.0.0\n")]);
+        let handed = root.path().join("handed");
+        let base_sha = git(&remote, &["rev-parse", "main"]).trim().to_string();
+        Bundle { base_sha, ..Default::default() }.write(&handed, "o/r").unwrap();
+        let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
+        let run = |there: String, writes: usize| {
+            let mut replies = vec![json_response(open_pr, ""), json_response(&there, "")];
+            replies.extend(std::iter::repeat_n(json_response("{}", ""), writes));
+            let (root, handed) = (root.path(), &handed);
+            async move { stage_run(root, &mut open_in(&["requirements.txt"]), Stage::Push(handed), replies).await.1 }
+        };
+        let first = run("[]".into(), 2).await;
+        let note = posted(&first[2]);
+        // The close failed last run, after the comment was taken.
+        let second = run(json!([{"body": note}]).to_string(), 1).await;
+        assert!(second.len() == 3 && second[2].starts_with("PATCH /repos/o/r/pulls/5 "), "{second:?}");
+    }
+
+    /// `fix-build` with `slow` fixers and twelve seconds: the steps handed over, as
+    /// (package, whether it has changes), and the packages left unfinished.
+    async fn built_in_time(slow: &'static [(&'static str, u64)]) -> (Vec<(String, bool)>, Vec<String>) {
+        let root = tempfile::tempdir().unwrap();
+        seeded(root.path(), &[("requirements.txt", "a==1.0.0\nb==1.0.0\nc==1.0.0\n")]);
+        let built = root.path().join("built");
+        let (mut gh, finish) = mock(vec![]);
+        gh.git = Some(format!("file://{}", root.path().display()));
+        let cfg =
+            FixCfg { workdir: root.path().join("work"), max_groups_per_repo: 10, build_budget: Duration::from_secs(12), ..cfg(false, &[]) };
+        SLOW.set(Some(slow));
+        let stats = run_stage(&gh, &mut open_packages(&["a", "b", "c"]), &one_repo(), &cfg, Stage::Build(&built)).await.unwrap();
+        SLOW.set(None);
+        assert_eq!(stats.errors, 0);
+        finish();
+        let bundle = Bundle::read(&built, "o/r").unwrap();
+        let package = |key: &str| key.rsplit('|').next().unwrap().to_string();
+        let steps = bundle.steps.iter().map(|s| (package(&s.key), !s.files.is_empty())).collect();
+        (steps, bundle.unfinished.iter().map(|(key, ..)| package(key)).collect())
+    }
+
+    #[tokio::test]
+    async fn a_fixer_that_hangs_is_cut_off_and_what_finished_is_handed_over() {
+        // It had nearly all the time: failed, so that it does not come first forever.
+        // What it had written by then, to later upgrades too, is not handed over.
+        HALFWAY.set(Some("a==1.0.1\nb==1.0.1\nc==1.0.1\n"));
+        let (steps, unfinished) = built_in_time(&[("b", 600)]).await;
+        HALFWAY.set(None);
+        assert_eq!(steps, [("a".to_string(), true), ("b".to_string(), false)]);
+        assert_eq!(unfinished, ["b", "c"]);
+        // One that only got what was left over was not reached, and uses no attempt.
+        let (steps, unfinished) = built_in_time(&[("a", 8), ("b", 600)]).await;
+        assert_eq!(steps, [("a".to_string(), true)]);
+        assert_eq!(unfinished, ["b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn an_open_pr_loses_nothing_the_fix_job_did_not_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("requirements.txt", "a==1.0.0\nb==1.0.0\n")]);
+        let base_sha = git(&remote, &["rev-parse", "main"]).trim().to_string();
+        let handed = root.path().join("handed");
+        let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
+        let id = |p: &str| (format!("o/r|PyPI|{p}"), "1".to_string(), "requirements.txt".to_string());
+        let step = |p: &str, content: Option<&str>| {
+            let (key, line, file) = id(p);
+            let files = content.map(|c| (file.clone(), Some(c.as_bytes().to_vec()))).into_iter().collect();
+            Step { key, line, file, files }
+        };
+        let proposed = |attempts: u32| {
+            let mut state = open_packages(&["a", "b"]);
+            for t in state.findings.values_mut() {
+                (t.status, t.fix_attempts) = (Status::FixProposed, attempts);
+            }
+            state
+        };
+        let upgraded = "a==1.0.1\nb==1.0.0\n";
+        // Nothing was finished, or only part: the PR is neither closed nor rebuilt.
+        for (steps, unfinished) in [(vec![], vec![id("a"), id("b")]), (vec![step("a", Some(upgraded))], vec![id("b")])] {
+            Bundle { base_sha: base_sha.clone(), steps, unfinished, ..Default::default() }.write(&handed, "o/r").unwrap();
+            let mut state = proposed(1);
+            let replies = vec![json_response(open_pr, ""), json_response("[]", ""), json_response("{}", "")];
+            let (stats, requests) = stage_run(root.path(), &mut state, Stage::Push(&handed), replies).await;
+            assert_eq!((stats.errors, requests.len()), (0, 3), "{requests:?}");
+            assert!(posted(&requests[2]).contains("- `b` 1.0.1 in `requirements.txt`"), "{requests:?}");
+            assert!(git(&remote, &["branch", "--list", "fix"]).is_empty(), "pushed");
+            assert!(state.findings.values().all(|t| t.status == Status::FixProposed && t.fix_attempts == 1), "{state:?}");
+        }
+        // One that never finishes leaves the PR at the limit, and the rest is rebuilt.
+        let steps = vec![step("a", Some(upgraded)), step("b", None)];
+        Bundle { base_sha, steps, unfinished: vec![id("b")], ..Default::default() }.write(&handed, "o/r").unwrap();
+        let mut state = proposed(2);
+        stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
+        assert_eq!(git(&remote, &["show", "fix:requirements.txt"]), upgraded);
+        let of = |p: &str| state.findings.values().find(|t| t.finding.package == p).unwrap();
+        assert_eq!((of("b").status, of("b").fix_attempts), (Status::Open, 3));
+        assert!(of("b").note.as_deref().is_some_and(|n| n.contains("does not finish in time")), "{state:?}");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_that_came_with_another_ones_step_is_not_unfinished() {
+        let go_mod = |a: &str, b: &str| format!("module m\n\ngo 1.22\n\nrequire (\n\texample.com/a v{a}\n\texample.com/b v{b}\n)\n");
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = seeded(root.path(), &[("go.mod", &go_mod("1.0.0", "1.0.0"))]);
+        let base_sha = git(&remote, &["rev-parse", "main"]).trim().to_string();
+        let mut state = State::default();
+        for package in ["example.com/a", "example.com/b"] {
+            let mut t = tracked("o/r", Status::FixProposed, 1);
+            t.finding.package = package.into();
+            state.findings.insert(t.finding.key(), t);
+        }
+        let both = go_mod("1.0.1", "1.0.1");
+        let step = Step {
+            key: "o/r|Go|example.com/a".into(),
+            line: "1".into(),
+            file: "go.mod".into(),
+            files: vec![("go.mod".into(), Some(both.clone().into_bytes()))],
+        };
+        let unfinished = vec![("o/r|Go|example.com/b".into(), "1".into(), "go.mod".into())];
+        let handed = root.path().join("handed");
+        Bundle { base_sha, steps: vec![step], unfinished, ..Default::default() }.write(&handed, "o/r").unwrap();
+        let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
+        stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
+        assert_eq!(git(&remote, &["show", "fix:go.mod"]), both);
     }
 }

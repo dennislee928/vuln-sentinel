@@ -395,6 +395,7 @@ impl App {
             }),
             branch: self.opts.fix_branch.clone(),
             close_legacy_prs: self.opts.close_legacy_prs,
+            build_budget: fix::BUILD_BUDGET,
             bot_authored_only: self.opts.auth_mode.as_deref() == Some("app"),
         }
     }

@@ -120,14 +120,18 @@ The split run is also stricter about what it accepts. `yarn.lock`, `pnpm-lock.ya
 - A new package comes from the public registry with an integrity value. A new npm package may not declare a `bin`.
 - A dependency is asked for by a version range: no path, archive, URL, alias or tag.
 - Go takes no new module.
-- Every release a lock file gains (`name@version`, also a new version of a known package) is looked up in the official npm registry or crates.io index. Its name, version and integrity value must be the registry's, and the upgraded package must require it, directly or through other new releases. The pull request lists them.
+- Every release a lock file gains (`name@version`, also a new version of a known package) is looked up in the official npm registry or crates.io index. Its name, version and integrity value must be the registry's, and the upgraded package (at the target or later in the same major line) must require it, directly or through other new releases. The pull request lists them.
 - An npm release that the registry shows with an install script or a `binding.gyp` is refused, unless the lock file already had an install script for that package.
 - A package from a private registry cannot be checked, so an upgrade that adds a release of one is left to a person. Its name is not sent to the public registry.
-- If a registry cannot be reached, nothing that needs it is pushed, no attempt is used, and an open fix PR is left as it is.
+- If a registry cannot be reached, nothing that needs it is pushed, no attempt is used, and an open fix PR is left as it is, with a comment on it naming the upgrades that could not be checked.
 
 For Cargo, the index says nothing about `build.rs` or procedural macros, which both run when a crate is built: a new crate cannot be checked for them.
 
+Known limit: "requires it" means that some release being checked asks for that name in a range the new version satisfies. Where npm or Cargo would install it is not worked out, so a hand-over can put another published release, within a required range, in a place where it changes what an unrelated package gets. The pull request lists every added release; check that the list is what the upgrade needs.
+
 A refused upgrade takes no place in `max-fix-groups`. None of these rules apply to `fix` or `run`.
+
+`fix-build` stops running fixers after 20 minutes for one repository and hands over what finished, so give its job more than that (the example uses 30). The upgrades it did not get to use no attempt. One that ran for half of that time or more and still did not finish counts as failed. An open fix PR that proposes an unfinished upgrade is neither rebuilt nor closed, and gets a comment saying so; an upgrade that keeps not finishing leaves the PR at `max-fix-attempts`.
 
 ### In the target repository
 
