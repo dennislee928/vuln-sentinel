@@ -19,6 +19,8 @@ pub struct Upgrade<'a> {
     pub old: &'a [String],
     /// Set when the file holds several compatibility lines of the package.
     pub line: Option<&'a str>,
+    /// The highest Go version the target's `go` directive may be raised to.
+    pub max_go: Option<&'a str>,
 }
 
 /// npm's, Cargo's default public registries; Go allows no new module at all.
@@ -61,7 +63,7 @@ pub fn check(path: &str, before: &str, after: &str, up: &Upgrade) -> Result<()> 
         "package.json" => package_json(before, after, up),
         "package-lock.json" => npm_lock(before, after, up),
         "Cargo.lock" => cargo_lock(before, after),
-        "go.mod" => go_mod(before, after),
+        "go.mod" => go_mod(before, after, up.max_go),
         "go.sum" => go_sum(before, after),
         n if requirements_file(n) => requirements(before, after, up),
         n => bail!("{n} is not a format that is upgraded automatically"),
@@ -426,14 +428,33 @@ fn go_module(module: &str) -> Result<()> {
     Ok(())
 }
 
+/// `1.26`, or `1.26.3`.
+pub fn go_numbers(version: &str) -> Option<Vec<u64>> {
+    let parts: Option<Vec<u64>> = version.split('.').map(|p| p.parse().ok()).collect();
+    parts.filter(|p| (2..=3).contains(&p.len()))
+}
+
+/// Whether a `go` directive may go from `old` to `new`: it stays, or rises to a
+/// version within `max`. A `max` of `1.26` takes every `1.26.x`.
+pub fn go_allowed(old: &str, new: &str, max: Option<&str>) -> bool {
+    match cmp_versions(new, old) {
+        Ordering::Equal => true,
+        Ordering::Less => false,
+        Ordering::Greater => max.and_then(go_numbers).zip(go_numbers(new)).is_some_and(|(max, mut new)| {
+            new.resize(max.len(), 0);
+            new <= max
+        }),
+    }
+}
+
 /// Versions of required modules may change and modules may be dropped. Nothing
 /// is added: offline there is no telling whether the upgrade needs it.
-fn go_mod(before: &str, after: &str) -> Result<()> {
+fn go_mod(before: &str, after: &str, max_go: Option<&str>) -> Result<()> {
     let (old, new) = (go_mod_parse(before)?, go_mod_parse(after)?);
     ensure!(old.rest == new.rest, "only `require` lines may change: no replace, toolchain or other directive");
     ensure!(
-        old.go == new.go || (!old.go.is_empty() && cmp_versions(&old.go, &new.go) == Ordering::Equal),
-        "the `go` directive may not change"
+        old.go == new.go || (!old.go.is_empty() && go_allowed(&old.go, &new.go, max_go)),
+        "the `go` directive may not change, or rise past the version set for this repository"
     );
     for (module, entry) in &new.require {
         let was = old.require.get(module).with_context(|| format!("the upgrade needs a new module: {module}"))?;
@@ -479,7 +500,7 @@ mod tests {
     /// `honest` is accepted; each single replacement in it is refused.
     fn only_honest(path: &str, before: &str, honest: &str, package: &str, target: &str, forged: &[(&str, &str)]) {
         let old = ["1.0.0".to_string()];
-        let upgrade = Upgrade { package, target, old: &old, line: None };
+        let upgrade = Upgrade { package, target, old: &old, line: None, max_go: None };
         check(path, before, honest, &upgrade).unwrap_or_else(|e| panic!("honest {path} refused: {e:#}"));
         for (from, to) in forged {
             assert!(honest.contains(from), "{path}: {from:?} is not in the honest file");
@@ -517,7 +538,10 @@ mod tests {
         ] {
             assert!(!supported(file) && !belongs(file, file), "{file}");
             let old = [];
-            assert!(check(file, "a", "b", &Upgrade { package: "p", target: "1.0.1", old: &old, line: None }).is_err(), "{file}");
+            assert!(
+                check(file, "a", "b", &Upgrade { package: "p", target: "1.0.1", old: &old, line: None, max_go: None }).is_err(),
+                "{file}"
+            );
         }
     }
 
@@ -537,7 +561,7 @@ mod tests {
             ],
         );
         let old = ["1.0.0".to_string()];
-        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None };
+        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None, max_go: None };
         let hashed = |v: &str| format!("p=={v} \\\n    --hash=sha256:{HASH}\n");
         assert!(check("requirements.txt", &hashed("1.0.0"), &hashed("1.0.1"), &upgrade).is_err());
     }
@@ -563,7 +587,7 @@ mod tests {
         // The fixer may not turn an alias of the upgraded name into a plain version either.
         let alias = r#"{"dependencies":{"p":"npm:other@1.0.0"}}"#;
         let old = [];
-        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None };
+        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None, max_go: None };
         assert!(check("package.json", alias, r#"{"dependencies":{"p":"^1.0.1"}}"#, &upgrade).is_err());
     }
 
@@ -602,7 +626,7 @@ mod tests {
         packages.push(("node_modules/q", entry(PUBLIC, "q", "2.0.0", "")));
         change(&mut packages);
         let old = ["1.0.0".to_string()];
-        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None };
+        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None, max_go: None };
         check("package-lock.json", &lock("1.0.0", &base_packages()), &lock("1.0.1", &packages), &upgrade)
     }
 
@@ -682,7 +706,7 @@ mod tests {
         let mut after = before.clone();
         after.push(("node_modules/tool", nested.1));
         let old = ["1.0.0".to_string()];
-        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None };
+        let upgrade = Upgrade { package: "p", target: "1.0.1", old: &old, line: None, max_go: None };
         let e = check("package-lock.json", &lock("1.0.0", &before), &lock("1.0.0", &after), &upgrade).expect_err("moved");
         assert!(format!("{e:#}").contains("may not have `bin`"), "{e:#}");
     }
@@ -707,7 +731,7 @@ mod tests {
     #[test]
     fn the_labs_own_upgrade_is_accepted() {
         let old = ["1.2.5".to_string()];
-        let upgrade = Upgrade { package: "minimist", target: "1.2.6", old: &old, line: None };
+        let upgrade = Upgrade { package: "minimist", target: "1.2.6", old: &old, line: None, max_go: None };
         let (before, after) = (include_str!("testdata/lab/lock.before.json"), include_str!("testdata/lab/lock.after.json"));
         assert!(!before.contains("funding") && after.contains("funding"));
         check("package-lock.json", before, after, &upgrade).unwrap();
@@ -754,6 +778,39 @@ mod tests {
                 ("version = 4", "version = 3"),
             ],
         );
+    }
+
+    #[test]
+    fn the_go_directive_rises_no_further_than_the_version_set() {
+        let gomod = |go: &str, v: &str| format!("module m\n\ngo {go}\n\nrequire github.com/a/p {v}\n");
+        let old = ["v1.0.0".to_string()];
+        let checked = |to: &str, max_go| {
+            let upgrade = Upgrade { package: "github.com/a/p", target: "v1.0.1", old: &old, line: None, max_go };
+            check("go.mod", &gomod("1.25.0", "v1.0.0"), &gomod(to, "v1.0.1"), &upgrade).is_ok()
+        };
+        for (to, max, allowed) in [
+            ("1.25.0", None, true),
+            ("1.26.0", None, false),
+            ("1.25.3", None, false),
+            ("1.25.3", Some("1.25"), true),
+            ("1.26.0", Some("1.25"), false),
+            ("1.26.0", Some("1.26"), true),
+            ("1.26.4", Some("1.26"), true),
+            ("1.26.4", Some("1.26.3"), false),
+            ("1.26.3", Some("1.26.3"), true),
+            ("1.26", Some("1.26.0"), true),
+            ("1.26rc1", Some("1.27"), false),
+            ("1.24.0", Some("1.27"), false),
+            ("1.26.0", Some("stable"), false),
+            ("1.26.0", Some("2"), false),
+        ] {
+            assert_eq!(checked(to, max), allowed, "{to} within {max:?}");
+        }
+        let upgrade = Upgrade { package: "github.com/a/p", target: "v1.0.1", old: &old, line: None, max_go: Some("1.26") };
+        let toolchain = gomod("1.26.0", "v1.0.1") + "\ntoolchain go1.26.0\n";
+        assert!(check("go.mod", &gomod("1.25.0", "v1.0.0"), &toolchain, &upgrade).is_err());
+        // Without a directive none is added.
+        assert!(check("go.mod", "module m\n", "module m\n\ngo 1.26\n", &upgrade).is_err());
     }
 
     #[test]
