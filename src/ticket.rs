@@ -23,6 +23,8 @@ pub struct TicketCfg {
     /// Branch of the ops repo, for report links.
     pub tracker_branch: String,
     pub report_dir: String,
+    /// Whose issues may be closed without any record of them in the state.
+    pub authors: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -222,6 +224,65 @@ async fn close_extra(gh: &GitHub, repo: &str, extra: u64, kept: u64) -> bool {
         Err(e) => Err(e),
     };
     closed.inspect_err(|e| tracing::warn!("cannot close {path}: {e:#}")).is_ok()
+}
+
+/// How long a scan speaks for the default branch.
+const CLEAN_FOR_HOURS: i64 = 6;
+
+const FOOTER: &str = "Managed by vuln-sentinel.";
+
+/// Close the open issues whose package a clean scan no longer finds and the
+/// state knows nothing of: fixed before there was a state, or since it was lost.
+async fn close_gone(
+    gh: &GitHub,
+    state: &State,
+    repos_with_issues: &HashSet<String>,
+    mut cache: HashMap<String, HashMap<String, Vec<Value>>>,
+    cfg: &TicketCfg,
+    stats: &mut TicketStats,
+) {
+    let fresh = chrono::Utc::now() - chrono::Duration::hours(CLEAN_FOR_HOURS);
+    for (repo, _) in state.clean_scans.iter().filter(|(repo, at)| **at > fresh && repos_with_issues.contains(*repo)) {
+        let issues = match cache.remove(repo) {
+            Some(issues) => issues,
+            None => match existing_issues(gh, repo).await {
+                Ok(issues) => issues,
+                Err(e) => {
+                    tracing::warn!("cannot list issues of {repo}: {e:#}");
+                    continue;
+                }
+            },
+        };
+        let prefix = format!("{repo}|");
+        for (group, found) in issues.iter().filter(|(group, _)| group.starts_with(&prefix)) {
+            // A finding still there, or an issue the state follows itself.
+            if state.findings.values().any(|t| &t.group() == group && (t.status != Status::Resolved || t.issue.is_some())) {
+                continue;
+            }
+            for issue in found {
+                let body = issue["body"].as_str().unwrap_or_default();
+                let author = issue["user"]["login"].as_str().unwrap_or_default();
+                let ours =
+                    body.starts_with(&marker(group)) && body.contains(FOOTER) && cfg.authors.iter().any(|a| a.eq_ignore_ascii_case(author));
+                let Some(number) = issue["number"].as_u64().filter(|_| ours && issue["state"] == "open") else { continue };
+                if cfg.dry_run {
+                    tracing::info!("[dry-run] would close {repo}#{number}: no longer detected");
+                    stats.closed += 1;
+                    continue;
+                }
+                let path = format!("/repos/{repo}/issues/{number}");
+                let comment = "✅ No longer detected on the default branch — closing. (vuln-sentinel)\n<!-- vuln-sentinel-closed:gone -->";
+                let closed = match comment_once(gh, &path, comment).await {
+                    Ok(()) => gh.patch(&path, &json!({"state": "closed", "state_reason": "completed"})).await.map(|_| ()),
+                    Err(e) => Err(e),
+                };
+                match closed {
+                    Ok(()) => stats.closed += 1,
+                    Err(e) => tracing::warn!("cannot close {path}: {e:#}"),
+                }
+            }
+        }
+    }
 }
 
 /// Create/update/close per-package issues so they mirror state.
@@ -431,6 +492,7 @@ pub async fn sync(gh: &GitHub, state: &mut State, repos_with_issues: &HashSet<St
             t.issue = (!deleted).then(|| issue.clone());
         }
     }
+    close_gone(gh, state, repos_with_issues, cache, cfg, &mut stats).await;
     Ok(stats)
 }
 
@@ -659,6 +721,94 @@ mod tests {
         assert_eq!((stats.created, finish().len()), (0, 1));
     }
 
+    /// An issue as an earlier run left it, for a package the state knows nothing of.
+    fn left_over(number: u64, package: &str, state: &str, author: &str) -> Value {
+        let group = format!("me/a|npm|{package}");
+        json!({"number": number, "state": state, "user": {"login": author},
+            "body": format!("{}\n| ⚠️ | [GHSA-1](u) |\n<sub>{FOOTER}</sub>", marker(&group))})
+    }
+
+    fn owners_cfg() -> TicketCfg {
+        TicketCfg { authors: vec![crate::identity::BOT_LOGIN.into(), "Owner".into()], ..plain_cfg(None) }
+    }
+
+    fn scanned_clean(hours_ago: i64) -> State {
+        let mut state = State::default();
+        state.clean_scans.insert("me/a".into(), Utc::now() - chrono::Duration::hours(hours_ago));
+        state
+    }
+
+    #[tokio::test]
+    async fn an_issue_fixed_before_there_was_a_state_is_closed() {
+        use crate::github::tests::{json_response, mock};
+        let mut by_hand = left_over(8, "by-hand", "open", "owner");
+        by_hand["body"] = json!(marker("me/a|npm|by-hand"));
+        let mut quoted = left_over(9, "quoted", "open", "owner");
+        quoted["body"] = json!(format!("see\n{}", quoted["body"].as_str().unwrap()));
+        let listed = json!([
+            left_over(1, "gone", "open", "owner"),
+            left_over(2, "closed-by-a-person", "closed", "owner"),
+            left_over(3, "strangers", "open", "someone"),
+            by_hand,
+            quoted,
+        ]);
+        let (gh, finish) =
+            mock(vec![json_response(&listed.to_string(), ""), json_response("[]", ""), json_response("{}", ""), json_response("{}", "")]);
+        let repos = HashSet::from(["me/a".to_string()]);
+        let stats = sync(&gh, &mut scanned_clean(0), &repos, &owners_cfg()).await.unwrap();
+        assert_eq!(stats.closed, 1);
+        let requests = finish();
+        let [_, _, said, closed] = requests.as_slice() else { panic!("{requests:?}") };
+        assert!(said.starts_with("POST /repos/me/a/issues/1/comments ") && said.contains("No longer detected"), "{said}");
+        assert!(closed.starts_with("PATCH /repos/me/a/issues/1 ") && closed.contains("completed"), "{closed}");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_closed_without_a_fresh_clean_scan() {
+        use crate::github::tests::mock;
+        let (gh, finish) = mock(vec![]);
+        let repos = HashSet::from(["me/a".to_string()]);
+        // Never read cleanly, read too long ago, or not in this run.
+        for (mut state, repos) in
+            [(State::default(), &repos), (scanned_clean(CLEAN_FOR_HOURS + 1), &repos), (scanned_clean(0), &HashSet::new())]
+        {
+            assert_eq!(sync(&gh, &mut state, repos, &owners_cfg()).await.unwrap().closed, 0);
+        }
+        assert!(finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_what_the_state_does_not_follow_is_closed_from_the_listing() {
+        use crate::github::tests::{json_response, mock};
+        let mut state = scanned_clean(0);
+        let finding = |package: &str, status| {
+            let mut t = t("GHSA-1", "HIGH", Some("6.0.0"), status);
+            t.finding.package = package.into();
+            t
+        };
+        let mut followed = finding("followed", Status::Resolved);
+        followed.issue =
+            Some(serde_json::from_value(json!({"repo": "me/a", "number": 2, "url": "", "body_hash": 0, "open": true})).unwrap());
+        state.findings.insert("open".into(), finding("open", Status::Open));
+        state.findings.insert("followed".into(), followed);
+        state.findings.insert("resolved".into(), finding("resolved", Status::Resolved));
+        let listed = ["open", "followed", "resolved"].map(|p| {
+            let number = p.len() as u64;
+            (format!("me/a|npm|{p}"), vec![left_over(number, p, "open", crate::identity::BOT_LOGIN)])
+        });
+        let cache = HashMap::from([("me/a".to_string(), HashMap::from(listed))]);
+        let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response("{}", "")]);
+        let mut stats = TicketStats::default();
+        close_gone(&gh, &state, &["me/a".to_string()].into(), cache.clone(), &owners_cfg(), &mut stats).await;
+        let requests = finish();
+        assert!(stats.closed == 1 && requests[2].starts_with("PATCH /repos/me/a/issues/8 "), "{requests:?}");
+
+        let (gh, finish) = mock(vec![]);
+        let dry = TicketCfg { dry_run: true, ..owners_cfg() };
+        close_gone(&gh, &state, &["me/a".to_string()].into(), cache, &dry, &mut stats).await;
+        assert!(finish().is_empty(), "a dry run writes nothing");
+    }
+
     #[tokio::test]
     async fn the_tracker_counts_one_advisory_on_two_versions_once() {
         use crate::github::tests::{json_response, mock};
@@ -675,6 +825,7 @@ mod tests {
             tracker_repo: Some("o/ops".into()),
             tracker_branch: "main".into(),
             report_dir: "r".into(),
+            authors: vec![],
         };
         sync_tracker(&gh, &mut state, &cfg).await.unwrap();
         let requests = finish();
@@ -688,7 +839,14 @@ mod tests {
         let mut state = State::default();
         state.findings.insert("k".into(), t("GHSA-1", "HIGH", Some("2.0.0"), Status::Open));
         let (gh, finish) = mock(vec![forbidden]);
-        let cfg = TicketCfg { dry_run: false, max_new: 5, tracker_repo: None, tracker_branch: "main".into(), report_dir: "r".into() };
+        let cfg = TicketCfg {
+            dry_run: false,
+            max_new: 5,
+            tracker_repo: None,
+            tracker_branch: "main".into(),
+            report_dir: "r".into(),
+            authors: vec![],
+        };
         let stats = sync(&gh, &mut state, &["me/a".to_string()].into(), &cfg).await.unwrap();
         assert_eq!((stats.created, stats.deferred), (0, 1));
         assert_eq!(finish().len(), 1);
@@ -712,7 +870,14 @@ mod tests {
         let mut state = State::default();
         state.findings.insert(gone.finding.key(), gone);
         state.days.entry("2026-10-01".into()).or_default().repos_scanned = 1;
-        let cfg = TicketCfg { dry_run: false, max_new: 5, tracker_repo: None, tracker_branch: "main".into(), report_dir: "reports".into() };
+        let cfg = TicketCfg {
+            dry_run: false,
+            max_new: 5,
+            tracker_repo: None,
+            tracker_branch: "main".into(),
+            report_dir: "reports".into(),
+            authors: vec![],
+        };
         use crate::github::tests::{json_response, mock};
         let refused = "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
         let (gh, finish) = mock(vec![refused, json_response("{}", ""), json_response("[]", ""), json_response("{}", "")]);
@@ -752,6 +917,7 @@ mod tests {
             tracker_repo: tracker.map(Into::into),
             tracker_branch: "main".into(),
             report_dir: "reports".into(),
+            authors: vec![],
         }
     }
 
@@ -1130,6 +1296,7 @@ mod tests {
             tracker_repo: Some("me/ops".into()),
             tracker_branch: "main".into(),
             report_dir: "reports".into(),
+            authors: vec![],
         };
         let (gh, finish) = mock(vec![json_response("[]", ""), json_response("{}", ""), json_response(r#"{"number":7}"#, "")]);
         sync_tracker(&gh, &mut state, &cfg).await.unwrap();
@@ -1158,6 +1325,7 @@ mod tests {
             tracker_repo: Some("me/ops".into()),
             tracker_branch: "main".into(),
             report_dir: "reports".into(),
+            authors: vec![],
         };
         let body = issue_body("me/a|npm|undici", &items, &cfg);
         assert!(body.starts_with("<!-- vuln-sentinel:me/a|npm|undici -->"));

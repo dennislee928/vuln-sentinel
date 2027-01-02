@@ -1696,6 +1696,104 @@ pub async fn advance_prs(gh: &GitHub, state: &mut State, cfg: &FixCfg) -> Result
     Ok(stats)
 }
 
+const DONE_NOTE: &str = "Closing: every upgrade of this pull request is on the default branch already. (vuln-sentinel)";
+const HELD_NOTE: &str = "The upgrades of this pull request are on the default branch already, but it holds commits vuln-sentinel did not \
+                         make, so it is left open. Close it once nothing in it is needed. (vuln-sentinel)";
+
+/// Every open pull request of the App, whether or not the state remembers it:
+/// queued auto-merge is switched off, and a fix pull request with nothing left to
+/// bring is closed. One that cannot be looked at is tried again next run.
+pub async fn tidy_prs(gh: &GitHub, repos: &[Repo], cfg: &FixCfg) {
+    for repo in repos.iter().filter(|r| !r.archived) {
+        let name = &repo.full_name;
+        let open = match gh.paginate_all(&format!("/repos/{name}/pulls?state=open&per_page=100"), None, 10).await {
+            Ok(open) => open,
+            Err(e) => {
+                tracing::warn!("{name}: cannot list pull requests: {e:#}");
+                continue;
+            }
+        };
+        for pr in open.iter().filter(|p| p["user"]["login"] == BOT_LOGIN) {
+            if let Err(e) = tidy_pr(gh, repo, pr, cfg).await {
+                tracing::warn!("{name}: cannot tidy pull request {}: {e:#}", pr["number"]);
+            }
+        }
+    }
+}
+
+async fn tidy_pr(gh: &GitHub, repo: &Repo, pr: &Value, cfg: &FixCfg) -> Result<()> {
+    let name = &repo.full_name;
+    let number = pr["number"].as_u64().context("pull request has no number")?;
+    // Server-side auto-merge would not wait for the required reviewers.
+    if !cfg.dry_run {
+        disable_auto_merge(gh, pr).await?;
+    }
+    let ours = pr["head"]["ref"] == cfg.branch.as_str()
+        && pr["head"]["repo"]["full_name"] == name.as_str()
+        && pr["base"]["ref"] == repo.default_branch.as_str();
+    if !ours {
+        return Ok(());
+    }
+    let head = pr["head"]["sha"].as_str().context("pull request has no head")?;
+    let base = crate::github::encode_ref(&repo.default_branch);
+    let compared: Value = gh.get(&format!("/repos/{name}/compare/{base}...{head}")).await?;
+    if !on_base(gh, repo, head, &compared).await? {
+        return Ok(());
+    }
+    let commits = compared["commits"].as_array().cloned().unwrap_or_default();
+    // A list cut short cannot show that every commit is the App's.
+    let all_ours = compared["total_commits"].as_u64() == Some(commits.len() as u64)
+        && commits.iter().all(|c| c["commit"]["message"].as_str().is_some_and(|m| m.lines().any(|l| l == APP_TRAILER)));
+    if cfg.dry_run {
+        tracing::info!("[dry-run] {name}#{number} is on {} already", repo.default_branch);
+        return Ok(());
+    }
+    let path = format!("/repos/{name}/issues/{number}");
+    if !all_ours {
+        return crate::ticket::comment_once(gh, &path, HELD_NOTE).await;
+    }
+    crate::ticket::comment_once(gh, &path, DONE_NOTE).await?;
+    gh.patch(&format!("/repos/{name}/pulls/{number}"), &json!({"state": "closed"})).await?;
+    Ok(())
+}
+
+/// Whether the default branch has every upgrade the pull request makes: no
+/// version it removes is there, and no package it moved is there at less than it
+/// moved it to. `false` for one that changes no dependency, or too much to tell.
+async fn on_base(gh: &GitHub, repo: &Repo, head: &str, compared: &Value) -> Result<bool> {
+    let name = &repo.full_name;
+    let files = compared["files"].as_array().context("comparison lists no files")?;
+    let from = compared["merge_base_commit"]["sha"].as_str().context("comparison has no merge base")?;
+    // GitHub lists no more files than this.
+    if files.len() >= 300 {
+        return Ok(false);
+    }
+    let mut upgrades = false;
+    for file in files.iter().filter_map(|f| f["filename"].as_str()).filter(|f| lockfiles::kind(f).is_some()) {
+        let mut sides = Vec::new();
+        for at in [from, head, &repo.default_branch] {
+            let content = gh.raw_file(name, file, at).await?.with_context(|| format!("{file} is not there at {at}"))?;
+            let deps = lockfiles::parse(file, &content)?;
+            sides.push(deps.into_iter().map(|d| (d.ecosystem, d.name, d.version)).collect::<BTreeSet<_>>());
+        }
+        let [before, after, now] = sides.as_slice() else { unreachable!("three sides were read") };
+        let removed: Vec<_> = before.difference(after).collect();
+        if removed.iter().any(|dep| now.contains(dep)) {
+            return Ok(false);
+        }
+        upgrades |= !removed.is_empty();
+        for (ecosystem, package, to) in after.difference(before) {
+            let line = compat_line(ecosystem, to);
+            let there: Vec<&String> =
+                now.iter().filter(|(_, p, v)| p == package && compat_line(ecosystem, v) == line).map(|(_, _, v)| v).collect();
+            if !there.is_empty() && there.iter().all(|v| cmp_versions(v, to) == Ordering::Less) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(upgrades)
+}
+
 /// `Some(true)` = all CI green, `Some(false)` = something failed, `None` = pending / no CI.
 pub fn ci_verdict(check_runs: &[Value], statuses: &[Value], merge_without_checks: bool) -> Option<bool> {
     if check_runs.is_empty() && statuses.is_empty() {
@@ -3245,6 +3343,107 @@ mod tests {
         let open_pr = r#"[{"number":5,"user":{"type":"Bot"},"head":{"sha":"h"}}]"#;
         stage_run(root.path(), &mut state, Stage::Push(&handed), vec![json_response(open_pr, "")]).await;
         assert_eq!(git(&remote, &["show", "fix:go.mod"]), both);
+    }
+
+    /// One pull request of the App, as `tidy_prs` finds it after a run that has
+    /// no state. Returns what was written.
+    async fn tidied(case: Tidy) -> Vec<String> {
+        use crate::github::tests::mock_with;
+        let lock = |v: &str| {
+            let source = "registry+https://github.com/rust-lang/crates.io-index";
+            format!("[[package]]\nname = \"serde_json\"\nversion = \"{v}\"\nsource = \"{source}\"\n")
+        };
+        let text = |t: String| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{t}", t.len());
+        let pr = json!([{"number": 16, "node_id": "PR_16", "auto_merge": {}, "user": {"login": case.author},
+            "head": {"ref": case.branch, "sha": "h", "repo": {"full_name": "o/r"}}, "base": {"ref": "main"}}]);
+        let message = if case.by_hand { "merge main".into() } else { format!("fix(deps): bump\n\n{APP_TRAILER}") };
+        let compared = json!({"merge_base_commit": {"sha": "b"}, "total_commits": case.total,
+            "files": [{"filename": case.file}], "commits": [{"commit": {"message": message}}]});
+        let (gh, finish) = mock_with(move |request| {
+            if request.starts_with("GET /repos/o/r/pulls?state=open") {
+                json_response(&pr.to_string(), "")
+            } else if request.starts_with("GET /repos/o/r/compare/main...h ") {
+                json_response(&compared.to_string(), "")
+            } else if request.contains("?ref=b ") {
+                text(lock(case.before))
+            } else if request.contains("?ref=h ") {
+                text(lock(case.after))
+            } else if request.contains("?ref=main ") {
+                text(lock(case.main))
+            } else if request.starts_with("GET /repos/o/r/issues/16/comments?") {
+                json_response(&json!(case.said.map(|body| json!({"body": body})).into_iter().collect::<Vec<_>>()).to_string(), "")
+            } else {
+                json_response(r#"{"data":{}}"#, "")
+            }
+        });
+        let repos = [Repo { full_name: "o/r".into(), default_branch: "main".into(), ..one_repo().remove("o/r").unwrap() }];
+        tidy_prs(&gh, &repos, &FixCfg { bot_authored_only: true, ..cfg(false, &[]) }).await;
+        finish().into_iter().filter(|r| !r.starts_with("GET ")).collect()
+    }
+
+    #[derive(Clone, Copy)]
+    struct Tidy {
+        author: &'static str,
+        branch: &'static str,
+        by_hand: bool,
+        total: u64,
+        file: &'static str,
+        before: &'static str,
+        after: &'static str,
+        main: &'static str,
+        said: Option<&'static str>,
+    }
+
+    /// Snow-talk's pull request 16: the same change was merged by hand.
+    const MERGED_BY_HAND: Tidy = Tidy {
+        author: BOT_LOGIN,
+        branch: "fix",
+        by_hand: false,
+        total: 1,
+        file: "Cargo.lock",
+        before: "1.0.154",
+        after: "1.0.157",
+        main: "1.0.157",
+        said: None,
+    };
+
+    #[tokio::test]
+    async fn a_fix_pr_with_nothing_left_to_bring_is_closed() {
+        for main in ["1.0.157", "1.0.160", "2.0.0"] {
+            let wrote = tidied(Tidy { main, ..MERGED_BY_HAND }).await;
+            let [off, said, closed] = wrote.as_slice() else { panic!("{main}: {wrote:?}") };
+            assert!(off.contains("disablePullRequestAutoMerge") && off.contains("PR_16"), "{off}");
+            assert!(said.starts_with("POST /repos/o/r/issues/16/comments ") && posted(said) == DONE_NOTE, "{said}");
+            assert!(closed.starts_with("PATCH /repos/o/r/pulls/16 ") && closed.contains("closed"), "{closed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fix_pr_that_still_brings_something_stays_with_auto_merge_off() {
+        for case in [
+            // Not merged, or merged at less than what the pull request brings.
+            Tidy { main: "1.0.154", ..MERGED_BY_HAND },
+            Tidy { main: "1.0.155", ..MERGED_BY_HAND },
+            // It changes no dependency that can be read.
+            Tidy { file: "package.json", ..MERGED_BY_HAND },
+            Tidy { before: "1.0.157", ..MERGED_BY_HAND },
+            // Not the fix branch.
+            Tidy { branch: "other", ..MERGED_BY_HAND },
+        ] {
+            let wrote = tidied(case).await;
+            assert!(wrote.len() == 1 && wrote[0].contains("disablePullRequestAutoMerge"), "{wrote:?}");
+        }
+        assert!(tidied(Tidy { author: "dennislee928", ..MERGED_BY_HAND }).await.is_empty(), "a person's");
+    }
+
+    #[tokio::test]
+    async fn a_fix_pr_holding_someone_elses_commit_is_left_open_and_told_once() {
+        for case in [Tidy { by_hand: true, ..MERGED_BY_HAND }, Tidy { total: 300, ..MERGED_BY_HAND }] {
+            let wrote = tidied(case).await;
+            assert!(wrote.len() == 2 && posted(&wrote[1]) == HELD_NOTE, "{wrote:?}");
+            let again = tidied(Tidy { said: Some(HELD_NOTE), ..case }).await;
+            assert_eq!(again.len(), 1, "{again:?}");
+        }
     }
 
     #[test]

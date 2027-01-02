@@ -348,6 +348,14 @@ impl App {
         let scanned: HashSet<String> =
             list.iter().map(|r| r.full_name.clone()).filter(|n| !failed.contains(n.as_str()) && !failed.contains("osv match")).collect();
         let r = self.state.reconcile(&findings, &scanned, &self.date, Utc::now());
+        for repo in &list {
+            let name = &repo.full_name;
+            if scanned.contains(name) && !partly.contains(name.as_str()) {
+                self.state.clean_scans.insert(name.clone(), Utc::now());
+            } else {
+                self.state.clean_scans.remove(name);
+            }
+        }
         tracing::info!(
             "scan: {} repos, {} deps, {} findings ({} new, {} resolved, {} reopened)",
             res.repos_scanned,
@@ -377,6 +385,12 @@ impl App {
             tracker_repo: self.opts.tracker_repo.clone(),
             tracker_branch: self.opts.tracker_branch.clone(),
             report_dir: self.opts.report_dir.display().to_string(),
+            // Who has written this tool's issues: the App, and before it the
+            // owner's own token. The owner is who reviews its pull requests.
+            authors: std::iter::once(identity::BOT_LOGIN.to_string())
+                .chain(self.opts.fix_reviewers.iter().cloned())
+                .chain(self.opts.fix_assignees.iter().cloned())
+                .collect(),
         }
     }
 
@@ -449,6 +463,11 @@ impl App {
         let cfg = self.fix_cfg();
         let st = fix::advance_prs(&self.gh, &mut self.state, &cfg).await?;
         tracing::info!("advance PRs: {st:?}");
+        // The App's own pull requests, also those no state remembers.
+        if cfg.bot_authored_only {
+            let repos = self.repos().await?;
+            fix::tidy_prs(&self.gh, &repos, &cfg).await;
+        }
         let targets: HashSet<String> = self.state.unresolved().map(|t| t.finding.repo.clone()).collect();
         if !targets.is_empty() {
             self.scan(Some(targets)).await?;
@@ -671,6 +690,27 @@ mod e2e;
 mod cli_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn verify_looks_at_the_apps_pull_requests_without_any_state() {
+        use crate::github::tests::{json_response, mock};
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, finish) = mock(vec![json_response("[]", "")]);
+        let mut app = app(dir.path(), &["verify", "--fix-reviewers", "owner"], gh);
+        app.opts.auth_mode = Some("app".into());
+        assert_eq!(app.ticket_cfg().authors, [identity::BOT_LOGIN, "owner"]);
+        app.repos = Some(vec![repos::Repo {
+            full_name: "o/r".into(),
+            default_branch: "main".into(),
+            archived: false,
+            fork: false,
+            private: false,
+            has_issues: true,
+            can_push: None,
+        }]);
+        app.verify().await.unwrap();
+        assert!(finish()[0].starts_with("GET /repos/o/r/pulls?state=open"));
+    }
+
     #[test]
     fn a_log_entry_holds_no_workflow_command() {
         let entry = log_text("INFO a ##[error]x\n::error::y\r  ::add-mask::z\n");
@@ -737,8 +777,11 @@ mod cli_tests {
         open.status = state::Status::Open;
         open.finding.file = "yarn.lock".into();
         app.state.findings.insert(open.finding.key(), open);
+        app.state.clean_scans.insert("o/r".into(), Utc::now());
         for unresolved in [1, 1, 0] {
             app.scan(None).await.unwrap();
+            // Only a scan that read everything lets anything be closed.
+            assert_eq!(app.state.clean_scans.contains_key("o/r"), unresolved == 0);
             assert_eq!(app.state.unresolved().count(), unresolved);
         }
         finish();

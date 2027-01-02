@@ -98,6 +98,9 @@ pub struct State {
     pub tracker_issue: Option<u64>,
     #[serde(default)]
     pub tracker_hash: u64,
+    /// Repositories whose latest scan read every dependency file, and when.
+    #[serde(default)]
+    pub clean_scans: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
